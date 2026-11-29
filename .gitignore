@@ -1,0 +1,9 @@
+.env
+logs/
+workspace/
+data/memory.json
+data/contacts.json
+data/edge_mochi_profile/
+salida.txt
+__pycache__/
+*.pyc

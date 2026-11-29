@@ -1,0 +1,399 @@
+{
+  "bloc de notas": {
+    "alias": [
+      "bloc",
+      "notepad",
+      "block de notas"
+    ],
+    "cmd": "notepad.exe",
+    "args": [],
+    "process": "notepad.exe",
+    "path_required": false,
+    "notes": "En PATH por defecto en Windows."
+  },
+  "edge": {
+    "alias": [
+      "edge",
+      "microsoft edge"
+    ],
+    "cmd": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "args": [
+      "--remote-debugging-port=9222",
+      "--user-data-dir=C:\\Users\\ANGEL\\AppData\\Local\\MochiEdge"
+    ],
+    "process": "msedge.exe",
+    "path_required": false,
+    "notes": "Perfil separado para Mochi (CDP). No usa el perfil por defecto por restricción de Chromium."
+  },
+  "calculadora": {
+    "alias": [
+      "calculadora",
+      "calc"
+    ],
+    "cmd": "explorer.exe",
+    "args": [
+      "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    ],
+    "path_required": false,
+    "notes": "App UWP lanzada vía explorer."
+  },
+  "explorador": {
+    "alias": [
+      "explorador",
+      "explorer",
+      "explorador de archivos",
+      "archivos",
+      "file explorer"
+    ],
+    "cmd": "explorer.exe",
+    "args": [],
+    "path_required": false,
+    "notes": "En PATH por defecto en Windows."
+  },
+  "whatsapp": {
+    "alias": [
+      "whatsapp",
+      "wa",
+      "wsp"
+    ],
+    "app_id": "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+    "cmd": "explorer.exe",
+    "args": [],
+    "path_required": false,
+    "notes": "App de Microsoft Store; se lanza vía explorer.exe shell:AppsFolder\\<app_id>."
+  },
+  "qwen": {
+    "alias": [
+      "qwen"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Qwen.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "armoury crate": {
+    "alias": [
+      "armoury crate",
+      "armourycrate",
+      "armoury"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "Armoury Crate"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía start."
+  },
+  "dts audio processing": {
+    "alias": [
+      "dts",
+      "dts audio",
+      "dts audio processing"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "DTS Audio Processing"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía start."
+  },
+  "fortnite": {
+    "alias": [
+      "fortnite"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "Fortnite"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía start."
+  },
+  "roblox": {
+    "alias": [
+      "roblox"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Roblox\\Roblox Player.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "antigravity": {
+    "alias": [
+      "antigravity"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Antigravity.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "bluestacks": {
+    "alias": [
+      "bluestacks",
+      "blue stacks"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\BlueStacks 5.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "sklauncher": {
+    "alias": [
+      "sklauncher",
+      "sk launcher",
+      "sklaunche"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\SKlauncher\\SKlauncher.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "uninstall sklauncher": {
+    "alias": [
+      "uninstall sklauncher",
+      "desinstalar sklauncher"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\SKlauncher\\Uninstall SKlauncher.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "lethal company": {
+    "alias": [
+      "lethal company",
+      "lethal"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Steam\\Lethal Company.url"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "steam": {
+    "alias": [
+      "steam"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Steam\\Steam.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "left 4 dead 2": {
+    "alias": [
+      "left 4 dead 2",
+      "left 4 dead",
+      "l4d2",
+      "l4d"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Steam\\Left 4 Dead 2.url"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "terminal": {
+    "alias": [
+      "terminal",
+      "cmd",
+      "consola"
+    ],
+    "cmd": "cmd.exe",
+    "args": [],
+    "path_required": false,
+    "notes": "cmd.exe; wt.exe no incluido en v1."
+  },
+  "powershell": {
+    "alias": [
+      "powershell",
+      "power shell",
+      "windows powershell"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Windows PowerShell\\Windows PowerShell.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "configuración": {
+    "alias": [
+      "configuracion",
+      "configuración",
+      "settings"
+    ],
+    "cmd": "explorer.exe",
+    "args": [
+      "ms-settings:"
+    ],
+    "path_required": false,
+    "notes": "URI ms-settings: lanzado vía explorer.exe."
+  },
+  "r studio": {
+    "alias": [
+      "r studio",
+      "rstudio",
+      "rstudio"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\RStudio.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "docker desktop": {
+    "alias": [
+      "docker",
+      "docker desktop"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\Users\\ANGEL\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Docker Desktop.lnk"
+    ],
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "vlc": {
+    "alias": [
+      "vlc",
+      "vlc media player",
+      "reproductor vlc"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\VideoLAN\\VLC media player.lnk"
+    ],
+    "process": "vlc.exe",
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "aimp": {
+    "alias": [
+      "aimp",
+      "reproductor aimp"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\AIMP\\AIMP.lnk"
+    ],
+    "process": "AIMP.exe",
+    "path_required": false,
+    "notes": "Lanzado vía acceso directo del menú Inicio."
+  },
+  "rompe coco": {
+    "alias": [
+      "rompe coco",
+      "rompecoco",
+      "rompe cocos",
+      "rompecocos"
+    ],
+    "cmd": "cmd.exe",
+    "args": [
+      "/c",
+      "start",
+      "",
+      "https://rompecoco-paramiamoryuli.onrender.com/"
+    ],
+    "path_required": false,
+    "notes": "Abre el juego Rompe Coco en el navegador."
+  },
+  "youtube": {
+    "alias": [
+      "youtube",
+      "yt",
+      "you tube"
+    ],
+    "cmd": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "args": [
+      "--remote-debugging-port=9222",
+      "--user-data-dir=C:\\Users\\ANGEL\\AppData\\Local\\MochiEdge",
+      "https://www.youtube.com"
+    ],
+    "process": "msedge.exe",
+    "path_required": false,
+    "notes": "Abre YouTube en Edge (Mochi) con CDP."
+  },
+  "haxball": {
+    "alias": [
+      "haxball",
+      "haball",
+      "hax",
+      "hax ball"
+    ],
+    "cmd": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "args": [
+      "--remote-debugging-port=9222",
+      "--user-data-dir=C:\\Users\\ANGEL\\AppData\\Local\\MochiEdge",
+      "https://www.haxball.com"
+    ],
+    "process": "msedge.exe",
+    "path_required": false,
+    "notes": "Abre HaxBall en Edge (Mochi) con CDP."
+  }
+}

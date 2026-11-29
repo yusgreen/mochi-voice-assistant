@@ -1,0 +1,26 @@
+openai>=1.30.0
+python-dotenv>=1.0.0
+ollama>=0.3.0      # Fase 3: fallback local (opcional en v1)
+# Fase 6: voz (STT/TTS)
+edge-tts>=6.1.0
+av>=12.0.0
+# Inspección de archivos (opcionales)
+openpyxl>=3.1.0
+python-docx>=1.1.0
+pypdf>=4.0.0
+Pillow>=10.0.0
+python-pptx>=0.6.23
+# Automatización de navegador (opcional, requiere playwright install)
+playwright>=1.40.0
+sounddevice>=0.4.6
+numpy>=1.24.0
+pyttsx3>=2.90
+pywin32>=306       # reproducción de MP3 vía WMP (Windows)
+# STT híbrido: fallback local
+faster-whisper>=1.0.0
+ctranslate2>=4.0.0
+# VAD (Voice Activity Detection)
+webrtcvad>=2.0.10
+# Wake word
+openwakeword>=0.6.0
+onnxruntime>=1.16.0
