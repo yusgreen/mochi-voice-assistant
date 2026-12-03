@@ -280,6 +280,9 @@ _EXECUTABLE_EXTENSIONS = (
     ".exe", ".bat", ".cmd", ".ps1", ".msi", ".scr", ".vbs", ".vbe", ".js",
     ".jse", ".wsf", ".wsh", ".com", ".pif", ".hta", ".cpl", ".jar", ".msix",
     ".appx",
+    # .lnk y .url son lanzadores: pueden apuntar fuera de los roots.
+    ".lnk", ".url", ".reg", ".inf", ".msc", ".dll", ".sys", ".application",
+    ".appref-ms", ".gadget", ".settingcontent-ms", ".psm1", ".ps2", ".job",
 )
 
 
@@ -463,7 +466,11 @@ def search_files(query: str = "", root: str = None, max_results: int = 50, max_d
                 if len(rel.parts) > max_depth:
                     dirnames[:] = []
                     continue
-                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in heavy]
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not d.startswith(".") and d not in heavy
+                    and not _is_forbidden_path(Path(dirpath) / d)
+                ]
                 if want_dirs:
                     for dn in dirnames:
                         if term and term not in dn.lower():
@@ -911,7 +918,7 @@ def open_file(path: str) -> Dict:
         return _contract(False, error="Ruta no permitida (fuera del sandbox)")
     # La apertura de aplicaciones tiene su propia via dedicada (open_app).
     if target.suffix.lower() in _EXECUTABLE_EXTENSIONS:
-        return _contract(False, error="Abrir ejecutables no esta permitido aqui; usa la apertura de apps.")
+        return _contract(False, error="Abrir ejecutables o accesos directos no esta permitido aqui; usa la apertura de apps.")
     if not target.exists():
         return _contract(False, error=f"No existe: {path}")
     try:
@@ -1780,7 +1787,9 @@ def open_tab(url: str = None) -> Dict:
         if not _is_safe_web_url(url):
             return _contract(False, error="Esquema de URL no permitido: usa http o https.")
         try:
-            subprocess.run(["cmd", "/c", "start", "", url], shell=False, timeout=10)
+            # Se evita cmd.exe: reparsing de la linea permite inyeccion con '&'.
+            import webbrowser
+            webbrowser.open(url)
             return _contract(True, data=f"Abriendo {url} en una nueva pestaña.")
         except Exception as e:
             logger.exception("Error abriendo URL %s", url)

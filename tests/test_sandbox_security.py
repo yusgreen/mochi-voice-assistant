@@ -341,3 +341,89 @@ def test_open_file_text_is_allowed(sandbox):
         res = tools.open_file(str(normal))
     assert res["ok"] is True, res
     mock_start.assert_called_once()
+
+
+def test_open_tab_does_not_use_cmd(monkeypatch):
+    url = "https://example.com/&PAYLOAD_MARKER"
+    with patch("webbrowser.open") as mock_open, patch("tools.subprocess.run") as mock_run:
+        res = tools.open_tab(url)
+    assert res["ok"] is True, res
+    mock_run.assert_not_called()
+    mock_open.assert_called_once_with(url)
+
+
+def test_open_tab_normal_https_uses_webbrowser():
+    with patch("webbrowser.open") as mock_open:
+        res = tools.open_tab("https://example.com/normal")
+    assert res["ok"] is True, res
+    mock_open.assert_called_once_with("https://example.com/normal")
+
+
+def test_open_tab_file_url_is_still_rejected():
+    with patch("webbrowser.open") as mock_open:
+        res = tools.open_tab("file:///C:/x")
+    assert res["ok"] is False, res
+    mock_open.assert_not_called()
+
+
+def test_open_file_lnk_is_rejected(sandbox):
+    fake = sandbox["root"] / "acceso.lnk"
+    fake.write_text("DUMMY_NO_REAL", encoding="utf-8")
+    with patch("os.startfile") as mock_start:
+        res = tools.open_file(str(fake))
+    assert res["ok"] is False, res
+    assert "accesos directos" in res["error"]
+    mock_start.assert_not_called()
+
+
+def test_open_file_url_shortcut_is_rejected(sandbox):
+    fake = sandbox["root"] / "acceso.url"
+    fake.write_text("DUMMY_NO_REAL", encoding="utf-8")
+    with patch("os.startfile") as mock_start:
+        res = tools.open_file(str(fake))
+    assert res["ok"] is False, res
+    mock_start.assert_not_called()
+
+
+def test_open_file_reg_is_rejected(sandbox):
+    fake = sandbox["root"] / "cambio.reg"
+    fake.write_text("DUMMY_NO_REAL", encoding="utf-8")
+    with patch("os.startfile") as mock_start:
+        res = tools.open_file(str(fake))
+    assert res["ok"] is False, res
+    mock_start.assert_not_called()
+
+
+def test_search_files_prunes_forbidden_directories(sandbox, monkeypatch):
+    root = sandbox["root"]
+    data = root / "data"
+    profile = data / "edge_mochi_profile"
+    profile.mkdir(parents=True)
+    (profile / "profundo.txt").write_text("DUMMY_NO_REAL", encoding="utf-8")
+    monkeypatch.setattr(tools.config, "DATA_DIR", data)
+
+    visited = []
+    original_walk = tools.os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        visited.append(str(top))
+        return original_walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(tools.os, "walk", spy_walk)
+    res = tools.search_files(query="profundo", root=str(root), max_depth=6)
+
+    assert res["ok"] is True, res
+    assert res["data"]["files"] == []
+    assert all("edge_mochi_profile" not in p for p in visited), visited
+
+
+def test_search_files_still_finds_legit_files(sandbox):
+    root = sandbox["root"]
+    legit = root / "sub" / "legit2.txt"
+    legit.parent.mkdir(parents=True)
+    legit.write_text("DUMMY_NO_REAL", encoding="utf-8")
+
+    res = tools.search_files(query="legit2", root=str(root), max_depth=5)
+    assert res["ok"] is True, res
+    names = [f["name"] for f in res["data"]["files"]]
+    assert "legit2.txt" in names
