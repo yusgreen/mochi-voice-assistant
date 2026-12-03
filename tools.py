@@ -371,6 +371,9 @@ def is_inside_workspace(path) -> bool:
 
 
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:\d+(?:[/?#].*)?$")
+_BLOCKED_URL_SCHEMES = ("javascript", "data", "file", "vbscript",
+                        "blob", "filesystem", "view-source", "chrome", "edge", "about",
+                        "resource", "moz-extension", "chrome-extension", "devtools", "jar")
 
 
 def _normalize_web_url(url: str) -> str:
@@ -379,6 +382,10 @@ def _normalize_web_url(url: str) -> str:
 
     s = str(url or "").strip()
     if not s:
+        return s
+    m_scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", s)
+    if m_scheme and m_scheme.group(1).lower() in _BLOCKED_URL_SCHEMES:
+        # Un esquema bloqueado nunca debe convertirse en http(s).
         return s
     if _HOST_PORT_RE.match(s):
         return "https://" + s
@@ -1794,7 +1801,8 @@ def open_tab(url: str = None) -> Dict:
         try:
             # Se evita cmd.exe: reparsing de la linea permite inyeccion con '&'.
             import webbrowser
-            webbrowser.open(url)
+            if not webbrowser.open_new_tab(url):
+                return _contract(False, error="No pude abrir el navegador predeterminado.")
             return _contract(True, data=f"Abriendo {url} en una nueva pestaña.")
         except Exception as e:
             logger.exception("Error abriendo URL %s", url)

@@ -345,7 +345,7 @@ def test_open_file_text_is_allowed(sandbox):
 
 def test_open_tab_does_not_use_cmd(monkeypatch):
     url = "https://example.com/&PAYLOAD_MARKER"
-    with patch("webbrowser.open") as mock_open, patch("tools.subprocess.run") as mock_run:
+    with patch("webbrowser.open_new_tab") as mock_open, patch("tools.subprocess.run") as mock_run:
         res = tools.open_tab(url)
     assert res["ok"] is True, res
     mock_run.assert_not_called()
@@ -353,7 +353,7 @@ def test_open_tab_does_not_use_cmd(monkeypatch):
 
 
 def test_open_tab_normal_https_uses_webbrowser():
-    with patch("webbrowser.open") as mock_open:
+    with patch("webbrowser.open_new_tab") as mock_open:
         res = tools.open_tab("https://example.com/normal")
     assert res["ok"] is True, res
     mock_open.assert_called_once_with("https://example.com/normal")
@@ -452,3 +452,43 @@ def test_file_url_is_not_normalized_and_rejected():
     url = tools._normalize_web_url("file:///C:/x")
     assert url == "file:///C:/x"
     assert tools._is_safe_web_url(url) is False
+
+
+def test_javascript_with_port_is_not_normalized():
+    assert tools._normalize_web_url("javascript:80") == "javascript:80"
+
+
+def test_javascript_with_port_is_rejected():
+    url = tools._normalize_web_url("javascript:80")
+    assert tools._is_safe_web_url(url) is False
+
+
+def test_data_with_port_is_not_normalized_and_rejected():
+    url = tools._normalize_web_url("data:80")
+    assert url == "data:80"
+    assert tools._is_safe_web_url(url) is False
+
+
+def test_file_with_port_is_not_normalized_and_rejected():
+    url = tools._normalize_web_url("file:8080/x")
+    assert url == "file:8080/x"
+    assert tools._is_safe_web_url(url) is False
+
+
+def test_normalize_hostname_port():
+    assert tools._normalize_web_url("mi-servidor:8080") == "https://mi-servidor:8080"
+
+
+def test_open_tab_returns_error_when_browser_unavailable():
+    with patch("webbrowser.open_new_tab", return_value=False) as mock_open:
+        res = tools.open_tab("https://example.com")
+    assert res["ok"] is False, res
+    assert "No pude abrir el navegador predeterminado." in res["error"]
+    mock_open.assert_called_once_with("https://example.com")
+
+
+def test_open_tab_returns_ok_and_opens_new_tab_once():
+    with patch("webbrowser.open_new_tab", return_value=True) as mock_open:
+        res = tools.open_tab("https://example.com/x")
+    assert res["ok"] is True, res
+    mock_open.assert_called_once_with("https://example.com/x")
