@@ -138,6 +138,18 @@ def _fast_power(texto: str):
     return None
 
 
+def _run_fast_power(action: str, msg: str, confirm_fn):
+    """Ejecuta energia por el dispatcher: una sola confirmacion y sin voz propia."""
+    tc = {"name": "system_power", "arguments": json.dumps({"action": action})}
+    res = _ejecutar_tool(tc, confirm_fn)
+    if isinstance(res, dict) and res.get("ok"):
+        return msg
+    err = (res.get("error") if isinstance(res, dict) else str(res)) or "No se pudo ejecutar."
+    if err.startswith(("Acción cancelada", "Confirmación requerida")):
+        return "Acción cancelada."
+    return err
+
+
 def _fast_system_volume(texto: str):
     """Control de volumen del sistema Windows sin LLM."""
     if not config.get_pref("fast_paths", True):
@@ -302,10 +314,12 @@ def _remember_youtube_results(result):
         data = result.get("data") if isinstance(result, dict) else None
         results = data.get("results") if isinstance(data, dict) else None
         if isinstance(results, list):
-            _LAST_YT_RESULTS = [
+            new_results = [
                 r for r in results
                 if isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"]
             ]
+            # Rebind atomico: los lectores trabajan sobre un snapshot local.
+            _LAST_YT_RESULTS = new_results
     except Exception:
         pass
 
@@ -385,7 +399,9 @@ def _fast_youtube_pick(texto: str):
     m = _YT_PICK_RE.match((texto or "").strip())
     if not m:
         return None
-    if not _LAST_YT_RESULTS:
+    # Snapshot local: el escritor hace rebind atomico y no muta la lista en sitio.
+    results = _LAST_YT_RESULTS
+    if not results:
         enabled = (os.environ.get("BROWSER_AUTOMATION") or config.get_env("BROWSER_AUTOMATION") or "0").lower() in {"1", "true", "yes", "on"}
         if not enabled or not _cdp_available():
             return "No tengo resultados a la vista. Primero pídeme una búsqueda."
@@ -401,13 +417,13 @@ def _fast_youtube_pick(texto: str):
         return None
     which, label = pick
     if which == "views":
-        best = max(_LAST_YT_RESULTS, key=lambda r: _views_as_int(r.get("views")))
+        best = max(results, key=lambda r: _views_as_int(r.get("views")))
     elif which == -1:
-        best = _LAST_YT_RESULTS[-1]
+        best = results[-1]
     else:
-        if which >= len(_LAST_YT_RESULTS):
+        if which >= len(results):
             return None
-        best = _LAST_YT_RESULTS[which]
+        best = results[which]
     url = best.get("url")
     if not url or not _open_youtube_url(url):
         return None
@@ -777,28 +793,10 @@ def procesar(texto: str, confirm_fn=None, stream: bool = False, on_chunk=None) -
             fp = _fast_power(texto)
             if fp is not None:
                 action, msg = fp
-                # Confirmación por voz obligatoria (nunca ejecutar sin afirmativa explícita)
-                approved = False
-                try:
-                    import voice as _voice
-
-                    approved = bool(_voice.confirm_by_voice("¿Confirmas %s? [s/n] " % action))
-                except Exception:
-                    try:
-                        approved = bool(confirm_fn("¿Confirmas %s? [s/n] " % action))
-                    except Exception:
-                        approved = False
                 memory.append_history("user", texto)
-                if not approved:
-                    memory.append_history("assistant", "Acción cancelada.")
-                    return "Acción cancelada."
-                res = TOOL_REGISTRY["system_power"]["fn"](action=action)
-                if isinstance(res, dict) and res.get("ok"):
-                    memory.append_history("assistant", msg)
-                    return msg
-                err = (res.get("error") if isinstance(res, dict) else str(res)) or "No se pudo ejecutar."
-                memory.append_history("assistant", err)
-                return err
+                out = _run_fast_power(action, msg, confirm_fn)
+                memory.append_history("assistant", out)
+                return out
         history = memory.get_history()
         messages = [{"role": "system", "content": llm.build_system_prompt()}] + history
         messages.append({"role": "user", "content": texto})
