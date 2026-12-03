@@ -61,8 +61,11 @@ def _ejecutar_tool(tc: dict, confirm_fn) -> dict:
         sensitive = False
     approved = True
     if sensitive:
+        if not callable(confirm_fn):
+            return {"ok": False, "data": None, "error": "Confirmación requerida y no disponible; acción denegada."}
         if name == "create_file":
-            if not _file_exists(str(args.get("path", ""))):
+            path = str(args.get("path", ""))
+            if not _file_exists(path) and tools.is_inside_workspace(path):
                 approved = True
             else:
                 approved = confirm_fn(_build_confirm_prompt(name, args))

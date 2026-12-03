@@ -156,6 +156,8 @@ def _sandbox_path(path: str) -> Path | None:
                     return None
             except ValueError:
                 return None
+        if _is_forbidden_path(target):
+            return None
         return target
     except Exception:
         return None
@@ -264,6 +266,49 @@ def delete_note(note_id: str) -> Dict:
         return _contract(False, error=f"Error borrando nota: {e}")
 
 
+_FORBIDDEN_NAMES = (
+    ".env",
+    "youtube_token.json",
+    "credentials.json",
+    "secrets.json",
+    "token.json",
+    "id_rsa",
+    "id_ed25519",
+)
+_FORBIDDEN_EXTENSIONS = (".pem", ".key", ".pfx", ".p12")
+
+
+def _is_forbidden_path(target: Path) -> bool:
+    """Bloquea credenciales y datos de sesion aunque esten bajo un root permitido."""
+    try:
+        resolved = target.resolve()
+    except Exception:
+        resolved = target
+    name = resolved.name.lower()
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name in _FORBIDDEN_NAMES:
+        return True
+    if resolved.suffix.lower() in _FORBIDDEN_EXTENSIONS:
+        return True
+    try:
+        resolved.relative_to((config.DATA_DIR / "edge_mochi_profile").resolve())
+        return True
+    except ValueError:
+        pass
+    except Exception:
+        pass
+    try:
+        resolved.relative_to(config.DATA_DIR.resolve())
+        if "token" in name:
+            return True
+    except ValueError:
+        pass
+    except Exception:
+        pass
+    return False
+
+
 def _allowed_roots() -> list:
     roots = [config.WORKSPACE_DIR]
     home = Path.home()
@@ -285,6 +330,8 @@ def _is_allowed_path(path) -> bool:
         target = Path(path).expanduser().resolve()
     except Exception:
         return False
+    if _is_forbidden_path(target):
+        return False
     for r in _allowed_roots():
         try:
             if target.is_relative_to(r.resolve()):
@@ -301,6 +348,18 @@ def _resolve_allowed_path(path) -> Path | None:
         target = Path(p).expanduser().resolve()
         return target if _is_allowed_path(target) else None
     return _sandbox_path(p)
+
+
+def is_inside_workspace(path) -> bool:
+    """True si la ruta resuelta queda dentro de WORKSPACE_DIR."""
+    p = str(path)
+    try:
+        if os.path.isabs(p) or p.startswith("~"):
+            target = Path(p).expanduser().resolve()
+            p = target.relative_to(config.WORKSPACE_DIR.resolve()).as_posix()
+        return _sandbox_path(p) is not None
+    except Exception:
+        return False
 
 
 def search_files(query: str = "", root: str = None, max_results: int = 50, max_depth: int = 6, sort: str = "created",
