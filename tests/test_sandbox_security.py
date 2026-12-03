@@ -427,3 +427,28 @@ def test_search_files_still_finds_legit_files(sandbox):
     assert res["ok"] is True, res
     names = [f["name"] for f in res["data"]["files"]]
     assert "legit2.txt" in names
+
+
+def test_normalize_localhost_port():
+    assert tools._normalize_web_url("localhost:3000") == "https://localhost:3000"
+
+
+def test_normalize_ip_port_with_path():
+    assert tools._normalize_web_url("127.0.0.1:8080/x") == "https://127.0.0.1:8080/x"
+
+
+def test_normalize_host_port_is_safe():
+    url = tools._normalize_web_url("localhost:3000")
+    assert tools._is_safe_web_url(url) is True
+
+
+def test_javascript_is_not_normalized_and_rejected():
+    url = tools._normalize_web_url("javascript:alert(1)")
+    assert url == "javascript:alert(1)"
+    assert tools._is_safe_web_url(url) is False
+
+
+def test_file_url_is_not_normalized_and_rejected():
+    url = tools._normalize_web_url("file:///C:/x")
+    assert url == "file:///C:/x"
+    assert tools._is_safe_web_url(url) is False

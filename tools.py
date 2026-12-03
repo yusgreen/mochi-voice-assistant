@@ -370,6 +370,9 @@ def is_inside_workspace(path) -> bool:
         return False
 
 
+_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:\d+(?:[/?#].*)?$")
+
+
 def _normalize_web_url(url: str) -> str:
     """Antepone https:// si la URL no trae esquema."""
     from urllib.parse import urlparse
@@ -377,6 +380,8 @@ def _normalize_web_url(url: str) -> str:
     s = str(url or "").strip()
     if not s:
         return s
+    if _HOST_PORT_RE.match(s):
+        return "https://" + s
     try:
         if not urlparse(s).scheme:
             s = "https://" + s
