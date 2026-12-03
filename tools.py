@@ -217,7 +217,7 @@ def list_files() -> Dict:
     try:
         files = []
         for p in config.WORKSPACE_DIR.rglob("*"):
-            if p.is_file():
+            if p.is_file() and not _is_forbidden_path(p):
                 rel = p.relative_to(config.WORKSPACE_DIR)
                 files.append({"path": rel.as_posix(), "size": p.stat().st_size})
         return _contract(True, data=sorted(files, key=lambda x: x["path"]))
@@ -276,6 +276,11 @@ _FORBIDDEN_NAMES = (
     "id_ed25519",
 )
 _FORBIDDEN_EXTENSIONS = (".pem", ".key", ".pfx", ".p12")
+_EXECUTABLE_EXTENSIONS = (
+    ".exe", ".bat", ".cmd", ".ps1", ".msi", ".scr", ".vbs", ".vbe", ".js",
+    ".jse", ".wsf", ".wsh", ".com", ".pif", ".hta", ".cpl", ".jar", ".msix",
+    ".appx",
+)
 
 
 def _is_forbidden_path(target: Path) -> bool:
@@ -362,6 +367,35 @@ def is_inside_workspace(path) -> bool:
         return False
 
 
+def _normalize_web_url(url: str) -> str:
+    """Antepone https:// si la URL no trae esquema."""
+    from urllib.parse import urlparse
+
+    s = str(url or "").strip()
+    if not s:
+        return s
+    try:
+        if not urlparse(s).scheme:
+            s = "https://" + s
+    except Exception:
+        pass
+    return s
+
+
+def _is_safe_web_url(url: str) -> bool:
+    """Solo permite http y https; bloquea file, data, javascript y esquemas de navegador."""
+    from urllib.parse import urlparse
+
+    try:
+        s = str(url or "").strip()
+        if not s:
+            return False
+        scheme = urlparse(s).scheme.lower()
+        return scheme in ("http", "https")
+    except Exception:
+        return False
+
+
 def search_files(query: str = "", root: str = None, max_results: int = 50, max_depth: int = 6, sort: str = "created",
                 created_after: str = None, created_before: str = None, name_contains: str = None, kind: str = "files") -> Dict:
     """Busca archivos y/o carpetas por nombre (contiene) en carpetas permitidas."""
@@ -435,6 +469,8 @@ def search_files(query: str = "", root: str = None, max_results: int = 50, max_d
                         if term and term not in dn.lower():
                             continue
                         p = Path(dirpath) / dn
+                        if _is_forbidden_path(p):
+                            continue
                         key = str(p)
                         if key in seen:
                             continue
@@ -464,6 +500,8 @@ def search_files(query: str = "", root: str = None, max_results: int = 50, max_d
                         if term and term not in fn.lower():
                             continue
                         p = Path(dirpath) / fn
+                        if _is_forbidden_path(p):
+                            continue
                         key = str(p)
                         if key in seen:
                             continue
@@ -871,6 +909,9 @@ def open_file(path: str) -> Dict:
     target = _resolve_allowed_path(path)
     if target is None:
         return _contract(False, error="Ruta no permitida (fuera del sandbox)")
+    # La apertura de aplicaciones tiene su propia via dedicada (open_app).
+    if target.suffix.lower() in _EXECUTABLE_EXTENSIONS:
+        return _contract(False, error="Abrir ejecutables no esta permitido aqui; usa la apertura de apps.")
     if not target.exists():
         return _contract(False, error=f"No existe: {path}")
     try:
@@ -1735,7 +1776,9 @@ def open_tab(url: str = None) -> Dict:
     import ctypes, time
 
     if url and str(url).strip():
-        url = str(url).strip()
+        url = _normalize_web_url(url)
+        if not _is_safe_web_url(url):
+            return _contract(False, error="Esquema de URL no permitido: usa http o https.")
         try:
             subprocess.run(["cmd", "/c", "start", "", url], shell=False, timeout=10)
             return _contract(True, data=f"Abriendo {url} en una nueva pestaña.")
@@ -1900,6 +1943,13 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
     port = os.environ.get("CDP_PORT") or config.get_env("CDP_PORT") or "9222"
     action = (action or "").strip().lower()
 
+    if action == "navigate":
+        if not url:
+            return _contract(False, error="Falta url")
+        url = _normalize_web_url(url)
+        if not _is_safe_web_url(url):
+            return _contract(False, error="Esquema de URL no permitido: usa http o https.")
+
     def _try_connect(pw):
         try:
             return pw.chromium.connect_over_cdp(f"http://localhost:{port}")
@@ -2024,6 +2074,9 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                 return _contract(True, data=f"Navegado a {url} (nueva pestaña)")
 
             if action == "get_text":
+                if not _is_safe_web_url(page.url):
+                    browser.close()
+                    return _contract(False, error="Esquema de URL no permitido: usa http o https.")
                 try:
                     page.wait_for_load_state("domcontentloaded", timeout=5000)
                 except Exception:
@@ -2091,6 +2144,9 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                 return _contract(True, data=f"Tecla '{text}' enviada.")
 
             if action == "screenshot":
+                if not _is_safe_web_url(page.url):
+                    browser.close()
+                    return _contract(False, error="Esquema de URL no permitido: usa http o https.")
                 import tempfile
                 path = os.path.join(tempfile.gettempdir(), "mochi_screenshot.png")
                 try:

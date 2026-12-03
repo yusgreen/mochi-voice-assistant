@@ -6,6 +6,7 @@ nunca leen, escriben ni borran rutas reales del usuario o del sistema.
 import json
 import os
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -180,3 +181,163 @@ def test_create_outside_workspace_requires_confirmation(sandbox, monkeypatch):
     )
     assert res["ok"] is False, res
     assert not target.exists()
+
+
+class _FakePage:
+    def __init__(self, url="about:blank"):
+        self.url = url
+        self.goto_calls = []
+        self.inner_text_calls = 0
+
+    def goto(self, url, **kwargs):
+        self.goto_calls.append(url)
+        self.url = url
+
+    def wait_for_load_state(self, *args, **kwargs):
+        pass
+
+    def evaluate(self, *args, **kwargs):
+        return False
+
+    def inner_text(self, selector):
+        self.inner_text_calls += 1
+        return "contenido"
+
+    def screenshot(self, *args, **kwargs):
+        self.screenshot_called = True
+
+
+class _FakeContext:
+    def __init__(self, page):
+        self.page = page
+        self.pages = [page]
+
+    def new_page(self):
+        return self.page
+
+
+class _FakeBrowser:
+    def __init__(self, ctx):
+        self.contexts = [ctx]
+
+    def close(self):
+        pass
+
+
+class _FakePW:
+    def __init__(self, browser):
+        self.chromium = MagicMock()
+        self.chromium.connect_over_cdp.return_value = browser
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _run_browser(page, action, **kwargs):
+    browser = _FakeBrowser(_FakeContext(page))
+    with patch("playwright.sync_api.sync_playwright", return_value=_FakePW(browser)):
+        return tools.browser_action(action=action, **kwargs)
+
+
+def test_browser_navigate_file_url_is_rejected(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage()
+    res = _run_browser(page, "navigate", url="file:///C:/Windows/win.ini")
+    assert res["ok"] is False, res
+    assert "Esquema de URL no permitido" in res["error"]
+    assert page.goto_calls == []
+
+
+def test_browser_navigate_javascript_url_is_rejected(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage()
+    res = _run_browser(page, "navigate", url="javascript:alert(1)")
+    assert res["ok"] is False, res
+    assert page.goto_calls == []
+
+
+def test_browser_navigate_data_url_is_rejected(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage()
+    res = _run_browser(page, "navigate", url="data:text/html,<h1>x</h1>")
+    assert res["ok"] is False, res
+    assert page.goto_calls == []
+
+
+def test_browser_navigate_chrome_url_is_rejected(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage()
+    res = _run_browser(page, "navigate", url="chrome://settings")
+    assert res["ok"] is False, res
+    assert page.goto_calls == []
+
+
+def test_browser_navigate_https_is_allowed(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage()
+    res = _run_browser(page, "navigate", url="https://example.com")
+    assert res["ok"] is True, res
+    assert page.goto_calls == ["https://example.com"]
+
+
+def test_open_tab_file_url_is_rejected():
+    with patch("tools.subprocess.run") as mock_run:
+        res = tools.open_tab(url="file:///C:/Windows/win.ini")
+    assert res["ok"] is False, res
+    assert "Esquema de URL no permitido" in res["error"]
+    mock_run.assert_not_called()
+
+
+def test_get_text_on_file_page_is_rejected(monkeypatch):
+    monkeypatch.setenv("BROWSER_AUTOMATION", "1")
+    page = _FakePage(url="file:///C:/Windows/win.ini")
+    res = _run_browser(page, "get_text")
+    assert res["ok"] is False, res
+    assert "Esquema de URL no permitido" in res["error"]
+    assert page.inner_text_calls == 0
+
+
+def test_search_files_filters_forbidden_files(sandbox):
+    root = sandbox["root"]
+    (root / ".env").write_text("DUMMY_NO_REAL", encoding="utf-8")
+    (root / "nota.txt").write_text("DUMMY_NO_REAL", encoding="utf-8")
+
+    res = tools.search_files(query=".", root=str(root), max_depth=3)
+    assert res["ok"] is True, res
+    names = [f["name"] for f in res["data"]["files"]]
+    assert ".env" not in names
+    assert "nota.txt" in names
+
+
+def test_list_files_filters_forbidden_files(sandbox):
+    root = sandbox["root"]
+    (root / ".env").write_text("DUMMY_NO_REAL", encoding="utf-8")
+    (root / "nota.txt").write_text("DUMMY_NO_REAL", encoding="utf-8")
+
+    res = tools.list_files()
+    assert res["ok"] is True, res
+    paths = [f["path"] for f in res["data"]]
+    assert ".env" not in paths
+    assert "nota.txt" in paths
+
+
+def test_open_file_executable_is_rejected(sandbox):
+    fake = sandbox["root"] / "programa.exe"
+    fake.write_text("DUMMY_NO_REAL", encoding="utf-8")
+    with patch("os.startfile") as mock_start:
+        res = tools.open_file(str(fake))
+    assert res["ok"] is False, res
+    assert "Abrir ejecutables" in res["error"]
+    mock_start.assert_not_called()
+
+
+def test_open_file_text_is_allowed(sandbox):
+    normal = sandbox["root"] / "documento.txt"
+    normal.write_text("DUMMY_NO_REAL", encoding="utf-8")
+    with patch("os.startfile") as mock_start:
+        res = tools.open_file(str(normal))
+    assert res["ok"] is True, res
+    mock_start.assert_called_once()
