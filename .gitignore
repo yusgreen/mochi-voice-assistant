@@ -7,3 +7,15 @@ data/edge_mochi_profile/
 salida.txt
 __pycache__/
 *.pyc
+
+# Secretos y estado runtime
+data/youtube_token.json
+data/*.bak
+data/config.json
+data/music_index.json
+data/music_prefs.json
+data/playlists/
+
+# Artefactos
+*.wav
+.pytest_cache/
