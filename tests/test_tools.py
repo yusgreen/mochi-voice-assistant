@@ -258,11 +258,15 @@ class ToolsTests(unittest.TestCase):
                 pass
 
     def test_registry_has_13_tools(self):
-        self.assertEqual(len(tools.TOOL_REGISTRY), 34)
+        self.assertEqual(len(tools.TOOL_REGISTRY), 53)
         expected = {
             "open_app", "list_apps", "create_file", "read_file", "delete_file",
             "list_files", "add_note", "list_notes", "search_notes", "delete_note",
-            "get_time", "get_date", "set_user_name", "search_files", "youtube_search", "youtube_auth", "youtube_my_playlists", "youtube_playlist_items", "open_file", "close_app", "inspect_file", "run_script", "read_document", "edit_document", "system_power", "system_volume", "window_action", "window_target", "close_tab_by_title", "close_tabs_except", "close_tabs", "open_tab", "browser_action", "append_file"
+            "get_time", "get_date", "set_user_name", "search_files", "youtube_search", "youtube_auth", "youtube_my_playlists", "youtube_playlist_items", "open_file", "close_app", "inspect_file", "run_script", "read_document", "edit_document", "system_power", "system_volume", "window_action", "window_target", "close_tab_by_title", "close_tabs_except", "close_tabs", "open_tab", "browser_action", "append_file",
+            "music_search", "music_play", "music_control", "music_rebuild_index", "music_recommend",
+            "music_like", "music_dislike", "music_favorites", "music_current", "music_skip", "music_reset_prefs", "music_seek",
+            "music_volume", "music_track_info",
+            "playlist_create", "playlist_add", "playlist_list", "playlist_play", "playlist_delete"
         }
         self.assertEqual(set(tools.TOOL_REGISTRY.keys()), expected)
 

@@ -250,6 +250,13 @@ _TOOL_GROUPS = {
         {"whatsapp", "mensaje", "mensajes", "enviar"},
         set(_WA_TOOLS),
     ),
+    "music": (
+        {"musica", "cancion", "canción", "playlist", "tema", "reproductor", "aimp"},
+        {"music_search", "music_play", "music_control", "music_rebuild_index", "music_recommend",
+         "music_like", "music_dislike", "music_favorites", "music_current", "music_skip", "music_reset_prefs", "music_seek",
+         "music_volume", "music_track_info",
+         "playlist_create", "playlist_add", "playlist_list", "playlist_play", "playlist_delete"},
+    ),
 }
 
 _TOOL_GROUP_STATE = {"groups": set(), "turns": 0}
@@ -551,6 +558,181 @@ def _fast_open(texto: str):
     return "Abriendo %s." % name
 
 
+def _fast_music(texto: str):
+    if not config.get_pref("fast_paths", True):
+        return None
+    import music as _music
+    t = (texto or "").strip().lower()
+    if not t:
+        return None
+    # Activación de modo música / poner música genérica
+    if any(k in t for k in ("vamos a escuchar musica", "vamos a escuchar música", "modo musica", "modo música", "pon musica", "pon música", "ponme musica", "ponme música")):
+        res = _music.play("") if False else None
+        # si no especifica canción, solo abrir AIMP o índice
+        try:
+            _music.build_index(force=False)
+        except Exception:
+            pass
+        aimp = _music._find_aimp()
+        if aimp:
+            try:
+                import subprocess
+                subprocess.Popen([aimp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        return "Modo música activado. Dime qué canción o playlist quieres."
+    # Repetir canción actual
+    if any(k in t for k in ("pon de nuevo esa canción", "pon de nuevo esa cancion", "repite esta canción", "repite esta cancion", "replay")):
+        p = None
+        try:
+            import music as _m
+            p = _m._CURRENT_SONG.get("path")
+        except Exception:
+            p = None
+        if p:
+            r = TOOL_REGISTRY["music_play"]["fn"](query_or_path=p)
+            if isinstance(r, dict) and r.get("ok"):
+                return "Reproduciendo de nuevo."
+        return "No hay canción sonando."
+    # Loop
+    if any(k in t for k in ("pon en loop", "loop esta canción", "loop esta cancion", "repetir en bucle", "modo bucle")):
+        r = TOOL_REGISTRY["music_control"]["fn"](action="repetir")
+        if isinstance(r, dict) and r.get("ok"):
+            return "Modo bucle activado."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    # Adelantar / retroceder
+    if any(k in t for k in ("adelanta la canción", "adelanta la cancion", "adelantar", "forward")):
+        r = TOOL_REGISTRY["music_seek"]["fn"](seconds=10)
+        if isinstance(r, dict) and r.get("ok"):
+            return "Adelantando 10 segundos."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    if any(k in t for k in ("retrocede la canción", "retrocede la cancion", "retroceder")):
+        r = TOOL_REGISTRY["music_seek"]["fn"](seconds=-10)
+        if isinstance(r, dict) and r.get("ok"):
+            return "Retrocediendo 10 segundos."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    # Siguiente / anterior / pausa
+    if t in ("siguiente canción", "siguiente cancion", "next song", "siguiente", "anterior canción", "anterior cancion", "prev song", "anterior"):
+        if "anterior" in t:
+            r = TOOL_REGISTRY["music_control"]["fn"](action="anterior")
+        else:
+            r = TOOL_REGISTRY["music_control"]["fn"](action="siguiente")
+        return (r.get("error") if isinstance(r, dict) and not r.get("ok") else ("Siguiente." if "siguiente" in t or "next" in t else "Anterior."))
+    if t in ("pausa la musica", "pausa la música", "pausa musica", "pausa música", "pausar musica"):
+        r = TOOL_REGISTRY["music_control"]["fn"](action="pausa")
+        return "Pausado." if (isinstance(r, dict) and r.get("ok")) else (r.get("error") if isinstance(r, dict) else None)
+    if t in ("reanuda la musica", "reanuda la música", "play musica", "play música"):
+        r = TOOL_REGISTRY["music_control"]["fn"](action="play")
+        return "Reanudando." if (isinstance(r, dict) and r.get("ok")) else (r.get("error") if isinstance(r, dict) else None)
+    # Crear playlist
+    m = re.match(r"^(?:crea|crear)\s+(?:la\s+)?playlist\s+(.+)$", t, re.IGNORECASE)
+    if m:
+        name = m.group(1).strip(" .,!?")
+        if name:
+            r = TOOL_REGISTRY["playlist_create"]["fn"](name=name)
+            if isinstance(r, dict) and r.get("ok"):
+                return "Playlist '%s' creada." % name
+            return (r.get("error") if isinstance(r, dict) else "No se pudo crear.") or "No se pudo crear."
+    # Reproducir playlist
+    m = re.match(r"^(?:pon|poner|reproduce)\s+(?:la\s+)?playlist\s+(.+)$", t, re.IGNORECASE)
+    if m:
+        name = m.group(1).strip(" .,!?")
+        if name:
+            r = TOOL_REGISTRY["playlist_play"]["fn"](name=name)
+            if isinstance(r, dict) and r.get("ok"):
+                return "Reproduciendo playlist '%s'." % name
+            return (r.get("error") if isinstance(r, dict) else "No se pudo reproducir.") or "No se pudo reproducir."
+    # Listar playlists
+    if t in ("qué playlists tengo", "que playlists tengo", "listar playlists", "mis playlists"):
+        r = TOOL_REGISTRY["playlist_list"]["fn"]()
+        data = r.get("data") if isinstance(r, dict) else None
+        names = data.get("playlists", []) if isinstance(data, dict) else []
+        if not names:
+            return "No tienes playlists creadas."
+        return "Playlists: " + ", ".join(names) + "."
+    # Recomendación por estado de ánimo
+    if any(k in t for k in ("recomienda", "recomiéndame", "recomiendame", "sugiere", "sugiéreme")) and ("cancion" in t or "canción" in t or "musica" in t or "música" in t or "tema" in t):
+        mood = None
+        for m in ("triste", "feliz", "alegre", "relajado", "relajada", "enojado", "calmado", "animado"):
+            if m in t:
+                mood = m
+                break
+        r = TOOL_REGISTRY["music_recommend"]["fn"](mood=mood)
+        if isinstance(r, dict) and r.get("ok"):
+            data = r.get("data") or {}
+            title = data.get("title") or "una canción"
+            if mood:
+                return "Porque estás %s, te recomiendo %s." % (mood, title)
+            return "Te recomiendo %s." % title
+        return (r.get("error") if isinstance(r, dict) else "No se pudo recomendar.") or "No se pudo recomendar."
+    # Feedback de gustos
+    if any(k in t for k in ("me gusta esta", "me gusta esa", "me encanta", "favorita", "añadir a favoritas", "agregar a favoritas")):
+        r = TOOL_REGISTRY["music_like"]["fn"]()
+        if isinstance(r, dict) and r.get("ok"):
+            return "Añadida a tus favoritas."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    if any(k in t for k in ("no me gusta", "quita de favoritas", "eliminar de favoritas", "dislike")):
+        r = TOOL_REGISTRY["music_dislike"]["fn"]()
+        if isinstance(r, dict) and r.get("ok"):
+            return "Quitada de favoritas."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    if any(k in t for k in ("olvida mis gustos", "resetear gustos", "borra preferencias musicales", "reinicia gustos")):
+        r = TOOL_REGISTRY["music_reset_prefs"]["fn"]()
+        if isinstance(r, dict) and r.get("ok"):
+            return "Olvidé tus gustos musicales."
+        return "No se pudo resetear."
+    if t in ("mis favoritas", "canciones favoritas", "qué favoritas tengo", "que favoritas tengo"):
+        r = TOOL_REGISTRY["music_favorites"]["fn"]()
+        data = r.get("data") if isinstance(r, dict) else None
+        favs = data.get("favorites", []) if isinstance(data, dict) else []
+        if not favs:
+            return "Aún no tienes favoritas."
+        titles = [f.get("title", "?") for f in favs[:10]]
+        return "Tus favoritas: " + ", ".join(titles) + "."
+    if t in ("qué canción suena", "que canción suena", "qué está sonando", "que está sonando", "canción actual"):
+        r = TOOL_REGISTRY["music_track_info"]["fn"]()
+        if isinstance(r, dict) and r.get("ok"):
+            d = r.get("data") or {}
+            title = d.get("title") or "una canción"
+            artist = d.get("artist")
+            return "Está sonando %s%s." % (title, (" de " + artist) if artist else "")
+        return "No hay canción sonando."
+    if any(k in t for k in ("sube el volumen de la música", "sube el volumen de la musica", "baja el volumen de la música", "baja el volumen de la musica")):
+        delta = 10 if "sube" in t else -10
+        r = TOOL_REGISTRY["music_volume"]["fn"](delta=delta)
+        if isinstance(r, dict) and r.get("ok"):
+            return "Volumen de la música ajustado."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    if t in ("salta esta", "salta esta canción", "siguiente, no me gusta", "skip"):
+        r = TOOL_REGISTRY["music_skip"]["fn"]()
+        if isinstance(r, dict) and r.get("ok"):
+            return "Saltando."
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    # Recomendación inteligente (aprende de gustos)
+    if any(k in t for k in ("recomiéndame algo que me guste", "recomiendame algo que me guste", "ponme algo que me guste", "algo que me guste")):
+        r = TOOL_REGISTRY["music_recommend"]["fn"](mood=None, smart=True)
+        if isinstance(r, dict) and r.get("ok"):
+            data = r.get("data") or {}
+            title = data.get("title") or "una canción"
+            return "Según tus gustos, te recomiendo %s." % title
+        return (r.get("error") if isinstance(r, dict) else "No se pudo.") or "No se pudo."
+    # Poner canción específica
+    m = re.match(r"^(?:pon|poner|reproduce|reproducir)\s+(?:la\s+)?(?:canción|cancion|música|música|musica|tema)\s+(.+)$", t, re.IGNORECASE)
+    if not m:
+        m = re.match(r"^(?:pon|poner)\s+(.+)$", t, re.IGNORECASE)
+    # evitar capturar "pon musica" ya manejado
+    if m:
+        q = m.group(1).strip(" .,!?")
+        if q and q not in ("musica", "música"):
+            r = TOOL_REGISTRY["music_play"]["fn"](query_or_path=q)
+            if isinstance(r, dict) and r.get("ok"):
+                data = r.get("data") or {}
+                title = data.get("title") or data.get("path") or q
+                return "Reproduciendo %s." % title
+            return (r.get("error") if isinstance(r, dict) else "No se pudo reproducir.") or "No se pudo reproducir."
+    return None
+
+
 def procesar(texto: str, confirm_fn=None, stream: bool = False, on_chunk=None) -> str:
     """Punto de entrada único del agente. NUNCA lanza."""
     if confirm_fn is None:
@@ -579,6 +761,11 @@ def procesar(texto: str, confirm_fn=None, stream: bool = False, on_chunk=None) -
                 memory.append_history("user", texto)
                 memory.append_history("assistant", fyp)
                 return fyp
+            fm = _fast_music(texto)
+            if fm is not None:
+                memory.append_history("user", texto)
+                memory.append_history("assistant", fm)
+                return fm
             fsv = _fast_system_volume(texto)
             if fsv is not None:
                 memory.append_history("user", texto)

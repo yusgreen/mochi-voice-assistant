@@ -11,6 +11,7 @@ from typing import Any, Dict
 
 import config
 import memory
+import music
 
 logger = logging.getLogger(__name__)
 
@@ -2412,6 +2413,90 @@ SCHEMA_CLOSE_APP = {
     "required": ["name"],
 }
 
+# --- Música (AIMP) --- wrappers delgados sobre music.py ---
+def music_search(query: str, limit: int = 5):
+    res = music.search(query, limit)
+    if not res:
+        return _contract(False, data={"results": []}, error=f"No encontré '{query}'.")
+    return _contract(True, data={"results": res}, error=None)
+
+
+def music_play(query_or_path: str):
+    return music.play(query_or_path)
+
+
+def music_control(action: str):
+    return music.control(action)
+
+
+def music_rebuild_index():
+    return music.rebuild_index()
+
+
+def music_recommend(mood: str = None):
+    return music.recommend(mood)
+
+
+def music_like(song: str = None):
+    return music.like(song)
+
+
+def music_dislike(song: str = None):
+    return music.dislike(song)
+
+
+def music_favorites():
+    return music.favorites()
+
+
+def music_current():
+    return music.current_song()
+
+
+def music_skip():
+    p = music._CURRENT_SONG.get("path") if hasattr(music, "_CURRENT_SONG") else None
+    if p:
+        music.record_skip(p)
+    # also skip in AIMP
+    return music.control("siguiente")
+
+
+def music_reset_prefs():
+    return music.reset_prefs()
+
+
+def music_seek(seconds: int):
+    return music.seek(seconds)
+
+
+def music_volume(delta: int):
+    return music.volume(delta)
+
+
+def music_track_info():
+    return music.track_info()
+
+
+def playlist_create(name: str, songs: list = None):
+    return music.playlist_create(name, songs)
+
+
+def playlist_add(playlist: str, song: str):
+    return music.playlist_add(playlist, song)
+
+
+def playlist_list():
+    return music.playlist_list()
+
+
+def playlist_play(name: str):
+    return music.playlist_play(name)
+
+
+def playlist_delete(name: str):
+    return music.playlist_delete(name)
+
+
 TOOL_REGISTRY = {
     "open_app": {"fn": open_app, "sensitive": False, "schema": SCHEMA_OPEN_APP},
     "list_apps": {"fn": list_apps, "sensitive": False, "schema": SCHEMA_LIST_APPS},
@@ -2447,4 +2532,23 @@ TOOL_REGISTRY = {
     "close_tabs": {"fn": close_tabs, "sensitive": True, "schema": SCHEMA_CLOSE_TABS},
     "open_tab": {"fn": open_tab, "sensitive": False, "schema": SCHEMA_OPEN_TAB},
     "browser_action": {"fn": browser_action, "sensitive": True, "schema": SCHEMA_BROWSER_ACTION},
+    "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+    "music_play": {"fn": music_play, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_path": {"type": "string"}}, "required": ["query_or_path"]}},
+    "music_control": {"fn": music_control, "sensitive": False, "schema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}},
+    "music_rebuild_index": {"fn": music_rebuild_index, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_recommend": {"fn": music_recommend, "sensitive": False, "schema": {"type": "object", "properties": {"mood": {"type": "string"}}}},
+    "music_like": {"fn": music_like, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
+    "music_dislike": {"fn": music_dislike, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
+    "music_favorites": {"fn": music_favorites, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_current": {"fn": music_current, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_skip": {"fn": music_skip, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_reset_prefs": {"fn": music_reset_prefs, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_seek": {"fn": music_seek, "sensitive": False, "schema": {"type": "object", "properties": {"seconds": {"type": "integer"}}, "required": ["seconds"]}},
+    "music_volume": {"fn": music_volume, "sensitive": False, "schema": {"type": "object", "properties": {"delta": {"type": "integer"}}, "required": ["delta"]}},
+    "music_track_info": {"fn": music_track_info, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "playlist_create": {"fn": playlist_create, "sensitive": False, "schema": {"type": "object", "properties": {"name": {"type": "string"}, "songs": {"type": "array", "items": {"type": "string"}}}, "required": ["name"]}},
+    "playlist_add": {"fn": playlist_add, "sensitive": False, "schema": {"type": "object", "properties": {"playlist": {"type": "string"}, "song": {"type": "string"}}, "required": ["playlist", "song"]}},
+    "playlist_list": {"fn": playlist_list, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "playlist_play": {"fn": playlist_play, "sensitive": False, "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    "playlist_delete": {"fn": playlist_delete, "sensitive": False, "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
 }

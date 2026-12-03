@@ -33,7 +33,7 @@ class VoiceBackendTests(unittest.TestCase):
             with patch.dict(os.environ, {"GROQ_API_KEY": ""}), patch("llm._get_client", return_value=client):
                 backend = voice.CloudSTT()
                 text, err = backend.transcribe(path)
-            self.assertEqual(text, "hola mundo")
+            self.assertEqual(text, "Hola mundo")
             self.assertIsNone(err)
         finally:
             try:
@@ -49,7 +49,7 @@ class VoiceBackendTests(unittest.TestCase):
         with patch("voice.FasterWhisperSTT._ensure_model", return_value=mock_model):
             backend = voice.FasterWhisperSTT()
             text, err = backend.transcribe("dummy.wav")
-        self.assertEqual(text, "hello")
+        self.assertEqual(text, "Hello")
         self.assertIsNone(err)
 
     def test_faster_whisper_stt_cleans_temp_on_error(self):

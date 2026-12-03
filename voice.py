@@ -196,7 +196,13 @@ def _build_stt_prompt():
     # Asegurar alias "blog de notas" para el bloc de notas
     if "bloc de notas" in [a.lower() for a in aliases] and "blog de notas" not in [a.lower() for a in aliases]:
         aliases.append("blog de notas")
-    parts = aliases + ["Mochi.", "Abre WhatsApp.", "Abre el bloc de notas.", "Apunta una nota.", "¿Qué hora es?", "Llámame Ángel."]
+    parts = aliases + [
+        "Mochi.", "Abre WhatsApp.", "Abre el bloc de notas.", "Apunta una nota.",
+        "¿Qué hora es?", "Llámame Ángel.", "Pon música.", "Me gusta esta canción.",
+        "Recomiéndame algo que me guste.", "Olvida mis gustos.", "Mis favoritas.",
+        "Siguiente canción.", "Pausa la música.", "Crea una playlist llamada Rock.",
+        "Abre YouTube.", "Abre AIMP.", "Baja el volumen.", "Sube el volumen.",
+    ]
     prompt = " ".join(parts)
     # Cap ~220 tokens (~880 chars)
     if len(prompt) > 880:
@@ -240,7 +246,7 @@ class CloudSTT(STTBackend):
             # open file manually to pass prompt
             f = open(audio_path, "rb")
             try:
-                create_kwargs = {"model": model_name, "file": f, "language": "es"}
+                create_kwargs = {"model": model_name, "file": f, "language": "es", "temperature": 0.0}
                 if prompt:
                     create_kwargs["prompt"] = prompt
                 resp = client.audio.transcriptions.create(**create_kwargs)
@@ -249,7 +255,7 @@ class CloudSTT(STTBackend):
             text = getattr(resp, "text", None)
             if text is None:
                 text = str(resp)
-            text = (text or "").strip()
+            text = _normalize_transcription((text or "").strip())
             if not text:
                 self._last_error = "La nube devolvió texto vacío."
                 return None, self._last_error
@@ -323,7 +329,7 @@ class FasterWhisperSTT(STTBackend):
 
         try:
             segments, info = model.transcribe(audio_path, beam_size=1, language="es")
-            text = " ".join(seg.text for seg in segments).strip()
+            text = _normalize_transcription(" ".join(seg.text for seg in segments).strip())
             if not text:
                 self._last_error = "El modelo local no detectó voz."
                 return None, self._last_error
@@ -811,6 +817,35 @@ def is_hallucination(text: str) -> bool:
         if freq >= max(4, len(words) * 0.6):
             return True
     return False
+
+
+_STT_CORRECTIONS = {
+    "mochy": "Mochi",
+    "mochie": "Mochi",
+    "anghel": "Ángel",
+    "angel": "Ángel",
+    "wathsapp": "WhatsApp",
+    "whatsap": "WhatsApp",
+    "youtube": "YouTube",
+    "aimp": "AIMP",
+}
+
+
+def _normalize_transcription(text: str) -> str:
+    if not text:
+        return text
+    import re
+    # Colapsar espacios
+    t = re.sub(r"\s+", " ", text).strip()
+    # Corregir términos comunes (palabra completa, case-insensitive)
+    def _repl(m):
+        key = m.group(0).lower()
+        return _STT_CORRECTIONS.get(key, m.group(0))
+    t = re.sub(r"\b[\wáéíóúñÁÉÍÓÚÑ]+\b", _repl, t)
+    # Capitalizar primera letra
+    if t:
+        t = t[0].upper() + t[1:]
+    return t
 
 
 def transcribe_file(audio_path: str):
