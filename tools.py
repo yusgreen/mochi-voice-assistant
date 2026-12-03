@@ -1360,7 +1360,7 @@ def system_power(action: str) -> Dict:
     """Control de energía del sistema (bloquear, suspender, apagar, reiniciar)."""
     enabled = (os.environ.get("SYSTEM_POWER") or config.get_env("SYSTEM_POWER") or "0").lower() in {"1", "true", "yes", "on"}
     if not enabled:
-        return _contract(False, error="Control de energía desactivado (SYSTEM_POWER=0). Actívalo en .env si lo deseas.")
+        return _contract(False, error="Control de energia desactivado. Para activarlo, pon SYSTEM_POWER=1 en el archivo .env y reinicia Mochi.")
     action = (action or "").strip().lower()
     try:
         if action == "lock":
@@ -1630,9 +1630,6 @@ Write-Output "NOTFOUND"
                 os.remove(ps_path)
             except OSError:
                 pass
-    except Exception as e:
-        logger.exception("Error en close_tab_by_title %s", title)
-        return _contract(False, error=f"Error: {e}")
     except Exception as e:
         logger.exception("Error en close_tab_by_title %s", title)
         return _contract(False, error=f"Error: {e}")
