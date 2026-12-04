@@ -1946,6 +1946,17 @@ def _ensure_cdp() -> bool:
     return False
 
 
+def _friendly_browser_error(exc) -> str:
+    """Traduce una excepcion de Playwright a un mensaje corto para el usuario."""
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    if "timeout" in name or "timeout" in text:
+        return "No pude interactuar con la pagina. Puede que no haya terminado de cargar o que el elemento no exista."
+    if "connect" in text or "cdp" in text or "websocket" in text or "econnrefused" in text:
+        return "No pude conectar al navegador. Verifica que Edge este abierto con depuracion remota."
+    return "Ocurrio un error al automatizar el navegador."
+
+
 def browser_action(action: str, url: str = None, selector: str = None, text: str = None, index: int = None, key: str = None) -> Dict:
     """Automatización de navegador vía CDP (Chrome/Edge con --remote-debugging-port)."""
     try:
@@ -1982,12 +1993,7 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
             if browser is None:
                 return _contract(
                     False,
-                    error=(
-                        f"No se pudo conectar al navegador en CDP puerto {port}. "
-                        "Cierra Edge normal y abre el acceso directo 'Edge (Mochi)' "
-                        "(perfil separado con depuración remota). "
-                        f"Verifica en el navegador: http://localhost:{port}/json/version"
-                    ),
+                    error="No pude conectar al navegador. Verifica que Edge este abierto con depuracion remota.",
                 )
             contexts = browser.contexts
             if not contexts:
@@ -2077,7 +2083,8 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                         browser.close()
                     except Exception:
                         pass
-                    return _contract(False, error="No pude abrir la página: %s" % (str(e) or "tiempo de espera agotado"))
+                    logger.exception("browser_action %s", action)
+                    return _contract(False, error=_friendly_browser_error(e))
                 for _old in list(_MOCHI_PAGES):
                     if _old is not page:
                         try:
@@ -2276,13 +2283,14 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                     return _contract(True, data=data)
                 except Exception as e:
                     browser.close()
-                    return _contract(False, error=f"Error controlando el video: {e}")
+                    logger.exception("browser_action %s", action)
+                    return _contract(False, error=_friendly_browser_error(e))
 
             browser.close()
             return _contract(False, error=f"Acción inválida: {action}")
     except Exception as e:
-        logger.exception("Error en browser_action %s", action)
-        return _contract(False, error=f"Error de automatización: {e}. ¿Lanzaste el navegador con --remote-debugging-port={port}?")
+        logger.exception("browser_action %s", action)
+        return _contract(False, error=_friendly_browser_error(e))
     finally:
         try:
             if browser is not None:
