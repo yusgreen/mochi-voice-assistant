@@ -19,3 +19,6 @@ data/playlists/
 # Artefactos
 *.wav
 .pytest_cache/
+
+# Base de datos runtime local
+mochi.db

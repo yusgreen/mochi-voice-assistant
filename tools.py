@@ -12,6 +12,7 @@ from typing import Any, Dict
 import config
 import memory
 import music
+import agenda
 
 logger = logging.getLogger(__name__)
 
@@ -2049,13 +2050,20 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                 if not url:
                     browser.close()
                     return _contract(False, error="Falta url")
-                # Abrir en una nueva pestaña para no pisar la página actual del usuario
-                # Reutilizar la pestaña de Mochi si sigue viva (por identidad o marca JS).
+                # Preferir una pestaña de YouTube ya abierta si vamos a YouTube,
+                # para no acumular pestañas ni perder el foco de la sesion actual.
                 page = None
-                for pg in _MOCHI_PAGES:
-                    if pg in ctx.pages:
-                        page = pg
-                        break
+                is_youtube = "youtube.com" in url
+                if is_youtube:
+                    yt_pages = [pg for pg in ctx.pages if "youtube.com" in (pg.url or "")]
+                    if yt_pages:
+                        page = yt_pages[-1]
+                if page is None:
+                    # Reutilizar la pestaña de Mochi si sigue viva.
+                    for pg in _MOCHI_PAGES:
+                        if pg in ctx.pages:
+                            page = pg
+                            break
                 if page is None:
                     for pg in ctx.pages:
                         try:
@@ -2073,18 +2081,38 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                     except Exception:
                         pass
                 except Exception as e:
-                    for _old in list(_MOCHI_PAGES):
-                        if _old is not page:
+                    # Si falla domcontentloaded, intentar con commit (mas tolerante)
+                    # solo si no hemos cerrado ya la pagina.
+                    if "timeout" in str(e).lower() or "TimeoutError" in type(e).__name__:
+                        try:
+                            page.goto(url, timeout=20000, wait_until="commit")
+                            # No esperar load_state tras commit; la pagina seguira cargando
+                        except Exception as e2:
+                            for _old in list(_MOCHI_PAGES):
+                                if _old is not page:
+                                    try:
+                                        _old.close()
+                                    except Exception:
+                                        pass
                             try:
-                                _old.close()
+                                browser.close()
                             except Exception:
                                 pass
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-                    logger.exception("browser_action %s", action)
-                    return _contract(False, error=_friendly_browser_error(e))
+                            logger.warning("browser_action navigate timeout commit: %s", e2)
+                            return _contract(False, error="La pagina tarda demasiado en responder; intentelo de nuevo o use otra URL.")
+                    else:
+                        for _old in list(_MOCHI_PAGES):
+                            if _old is not page:
+                                try:
+                                    _old.close()
+                                except Exception:
+                                    pass
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+                        logger.exception("browser_action %s", action)
+                        return _contract(False, error=_friendly_browser_error(e))
                 for _old in list(_MOCHI_PAGES):
                     if _old is not page:
                         try:
@@ -2097,7 +2125,7 @@ def browser_action(action: str, url: str = None, selector: str = None, text: str
                     pass
                 _MOCHI_PAGES[:] = [page]
                 browser.close()
-                return _contract(True, data=f"Navegado a {url} (nueva pestaña)")
+                return _contract(True, data=f"Navegado a {url}")
 
             if action == "get_text":
                 if not _is_safe_web_url(page.url):
@@ -2560,11 +2588,41 @@ def music_search(query: str, limit: int = 5):
     res = music.search(query, limit)
     if not res:
         return _contract(False, data={"results": []}, error=f"No encontré '{query}'.")
-    return _contract(True, data={"results": res}, error=None)
+    # Compactar: solo nombre, ruta y formato
+    compact = [{
+        "name": it.get("title"),
+        "path": it.get("path"),
+        "format": it.get("ext", ""),
+    } for it in res]
+    return _contract(True, data={"results": compact}, error=None)
 
 
 def music_play(query_or_path: str):
     return music.play(query_or_path)
+
+
+def music_queue(queries: list):
+    return music.enqueue_tracks(queries)
+
+
+def music_queue_list():
+    return music.get_queue()
+
+
+def music_queue_clear():
+    return music.clear_queue()
+
+
+def music_now_playing():
+    return music.get_now_playing()
+
+
+def music_queue_remove(query_or_index=None, index: int = None, query: str = None):
+    """Quita una pista puntual de la cola (nombre/posicion/ultima)."""
+    target = query_or_index
+    if target is None:
+        target = index if index is not None else query
+    return music.queue_remove(target)
 
 
 def music_control(action: str):
@@ -2591,16 +2649,26 @@ def music_favorites():
     return music.favorites()
 
 
+def music_stats(period: str = "today"):
+    return music.music_stats(period)
+
+
+def music_play_favorite(limit: int = 5):
+    return music.music_play_favorite(limit)
+
+
 def music_current():
     return music.current_song()
 
 
 def music_skip():
-    p = music._CURRENT_SONG.get("path") if hasattr(music, "_CURRENT_SONG") else None
-    if p:
-        music.record_skip(p)
-    # also skip in AIMP
-    return music.control("siguiente")
+    """Salta la canción actual. Si hay cola, reproduce la siguiente encolada.
+
+    Delega en la API pública `music.skip()`, que registra el skip, desactiva
+    repeat y fuerza el avance de PLAY_QUEUE (sin depender del 'next' de AIMP,
+    que con repeat ON podía repetir la pista anterior).
+    """
+    return music.skip()
 
 
 def music_reset_prefs():
@@ -2637,6 +2705,35 @@ def playlist_play(name: str):
 
 def playlist_delete(name: str):
     return music.playlist_delete(name)
+
+
+# ---- Agenda / Calendar tools ----
+def agenda_add(text: str, due: str = None):
+    return agenda.agenda_add(text, due)
+
+
+def agenda_list(include_completed: bool = False, due_before: str = None):
+    return agenda.agenda_list(include_completed, due_before)
+
+
+def agenda_complete(item_id: int):
+    return agenda.agenda_complete(item_id)
+
+
+def agenda_delete(item_id: int):
+    return agenda.agenda_delete(item_id)
+
+
+def confirm_action(token: str):
+    """Ejecuta la acción sensible pendiente descrita por el token.
+    
+    Esta tool es llamada por el modelo después de que el usuario confirme oralmente
+    (ej. "sí", "adelante", "confirmo"). El token fue devuelto por una tool sensible
+    que quedó pendiente de confirmación.
+    """
+    # El token se resuelve en LiveToolBridge._resolve_token
+    # Aquí solo mantenemos la interfaz para el registro
+    return {"ok": False, "data": None, "error": "confirm_action debe ejecutarse vía LiveToolBridge, no directamente"}
 
 
 TOOL_REGISTRY = {
@@ -2676,12 +2773,19 @@ TOOL_REGISTRY = {
     "browser_action": {"fn": browser_action, "sensitive": True, "schema": SCHEMA_BROWSER_ACTION},
     "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
     "music_play": {"fn": music_play, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_path": {"type": "string"}}, "required": ["query_or_path"]}},
+    "music_queue": {"fn": music_queue, "sensitive": False, "schema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "description": "Titulos en el orden en que deben sonar despues de la cancion actual"}}, "required": ["queries"]}},
+    "music_queue_list": {"fn": music_queue_list, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_queue_clear": {"fn": music_queue_clear, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_now_playing": {"fn": music_now_playing, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_queue_remove": {"fn": music_queue_remove, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_index": {"type": "string", "description": "Titulo o parte del titulo, posicion 1-based como texto, o 'ultima' para la ultima anadida"}, "index": {"type": "integer", "description": "Posicion 1-based en la cola (1 = la siguiente)"}, "query": {"type": "string", "description": "Titulo o palabras de la cancion a quitar"}}}},
     "music_control": {"fn": music_control, "sensitive": False, "schema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}},
     "music_rebuild_index": {"fn": music_rebuild_index, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_recommend": {"fn": music_recommend, "sensitive": False, "schema": {"type": "object", "properties": {"mood": {"type": "string"}}}},
     "music_like": {"fn": music_like, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
     "music_dislike": {"fn": music_dislike, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
     "music_favorites": {"fn": music_favorites, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_stats": {"fn": music_stats, "sensitive": False, "schema": {"type": "object", "properties": {"period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "today"}}}},
+    "music_play_favorite": {"fn": music_play_favorite, "sensitive": False, "schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}},
     "music_current": {"fn": music_current, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_skip": {"fn": music_skip, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_reset_prefs": {"fn": music_reset_prefs, "sensitive": False, "schema": {"type": "object", "properties": {}}},
@@ -2693,4 +2797,9 @@ TOOL_REGISTRY = {
     "playlist_list": {"fn": playlist_list, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "playlist_play": {"fn": playlist_play, "sensitive": False, "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     "playlist_delete": {"fn": playlist_delete, "sensitive": False, "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    "agenda_add": {"fn": agenda_add, "sensitive": False, "schema": {"type": "object", "properties": {"text": {"type": "string"}, "due": {"type": "string"}}, "required": ["text"]}},
+    "agenda_list": {"fn": agenda_list, "sensitive": False, "schema": {"type": "object", "properties": {"include_completed": {"type": "boolean", "default": False}, "due_before": {"type": "string"}}}},
+    "agenda_complete": {"fn": agenda_complete, "sensitive": False, "schema": {"type": "object", "properties": {"item_id": {"type": "integer"}}, "required": ["item_id"]}},
+    "agenda_delete": {"fn": agenda_delete, "sensitive": False, "schema": {"type": "object", "properties": {"item_id": {"type": "integer"}}, "required": ["item_id"]}},
+    "confirm_action": {"fn": confirm_action, "sensitive": False, "schema": {"type": "object", "properties": {"token": {"type": "string"}}, "required": ["token"]}},
 }

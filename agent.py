@@ -36,13 +36,58 @@ def _file_exists(path: str) -> bool:
         return False
 
 
-def _ejecutar_tool(tc: dict, confirm_fn) -> dict:
-    name = tc.get("name")
-    raw_args = tc.get("arguments") or "{}"
-    try:
-        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-    except Exception:
-        return {"ok": False, "data": None, "error": "Argumentos inválidos (JSON malformado)"}
+# Acciones de navegador ya habilitadas por BROWSER_AUTOMATION: no requieren
+# confirmacion adicional (misma politica que la cascada).
+BROWSER_AUTO_ACTIONS = {
+    "video_control",
+    "skip_ad",
+    "get_text",
+    "list_pages",
+    "screenshot",
+    "switch_tab",
+    "navigate",
+    "type",
+    "press_key",
+    "click",
+}
+
+# Acciones de energia que se ejecutan SIN confirmacion (el usuario las pide
+# explicitamente con verbo directo: "bloquea", "suspende").
+# shutdown/restart siguen requiriendo confirmacion por ser destructivas.
+SYSTEM_POWER_AUTO_ACTIONS = {"lock", "sleep"}
+
+
+def is_sensitive_call(name: str, args: dict) -> bool:
+    """True si la llamada necesita confirmacion explicita del usuario."""
+    tool = TOOL_REGISTRY.get(name)
+    if not tool or not tool.get("sensitive", False):
+        return False
+    if name == "browser_action":
+        action = str((args or {}).get("action", "")).strip().lower()
+        if action in BROWSER_AUTO_ACTIONS:
+            return False
+    if name == "system_power":
+        action = str((args or {}).get("action", "")).strip().lower()
+        if action in SYSTEM_POWER_AUTO_ACTIONS:
+            return False
+    return True
+
+
+def execute_tool(name: str, args: dict, confirm_fn=None) -> dict:
+    """Ejecuta una tool del registro con `args` ya parseado. Nunca lanza.
+
+    Punto de despacho unico para la cascada (`_ejecutar_tool`) y para
+    Gemini Live (`live_tools`), sin duplicar la politica de confirmacion.
+    """
+    name = str(name or "")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return {
+            "ok": False,
+            "data": None,
+            "error": "Argumentos inválidos (se esperaba un objeto JSON)",
+        }
 
     tool = TOOL_REGISTRY.get(name)
     if tool is None:
@@ -58,6 +103,9 @@ def _ejecutar_tool(tc: dict, confirm_fn) -> dict:
         "video_control", "skip_ad", "get_text", "list_pages", "screenshot", "switch_tab",
         "navigate", "type", "press_key", "click",
     }:
+        sensitive = False
+    # Acciones de energía auto-ejecutables: lock, sleep (suspend)
+    if name == "system_power" and str(args.get("action", "")).strip().lower() in SYSTEM_POWER_AUTO_ACTIONS:
         sensitive = False
     approved = True
     if sensitive:
@@ -76,12 +124,27 @@ def _ejecutar_tool(tc: dict, confirm_fn) -> dict:
 
     try:
         result = tool["fn"](**args)
-        logger.info("Tool %s args=%s -> ok=%s error=%s", name, raw_args, result.get("ok"), result.get("error"))
+        try:
+            log_args = json.dumps(args, ensure_ascii=False, default=str)
+        except Exception:
+            log_args = repr(args)
+        logger.info("Tool %s args=%s -> ok=%s error=%s", name, log_args, result.get("ok"), result.get("error"))
         return result
     except Exception as e:
         logger.exception("Error ejecutando tool %s", name)
-        logger.info("Tool %s args=%s -> ok=False error=%s", name, raw_args, e)
+        logger.info("Tool %s args=%s -> ok=False error=%s", name, args, e)
         return {"ok": False, "data": None, "error": f"Error ejecutando {name}: {e}"}
+
+
+def _ejecutar_tool(tc: dict, confirm_fn) -> dict:
+    """Wrapper de compatibilidad: recibe el `tool_call` estilo OpenAI."""
+    name = tc.get("name")
+    raw_args = tc.get("arguments") or "{}"
+    try:
+        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+    except Exception:
+        return {"ok": False, "data": None, "error": "Argumentos inválidos (JSON malformado)"}
+    return execute_tool(name, args, confirm_fn)
 
 
 def _confirm_console(prompt: str) -> bool:

@@ -25,8 +25,8 @@ _clients = {}
 TOOL_DESCRIPTIONS = {
     "open_app": "Abre una aplicación del whitelist en Windows. Úsala cuando el usuario diga 'abre X', 'lanza X', 'ejecuta X'.",
     "list_apps": "Lista las aplicaciones disponibles en el whitelist. Úsala cuando el usuario pregunte qué apps puede abrir.",
-    "create_file": "Crea o sobrescribe un archivo de texto en las carpetas permitidas (workspace, Documentos, Descargas, Escritorio, etc.). Úsala para 'crea un archivo', 'escribe en X', 'guarda esto en un archivo'. NO la uses para notas persistentes (usa add_note). ACCIÓN DESTRUCTIVA si sobrescribe, requiere confirmación.",
-    "append_file": "Añade texto al final de un archivo (creándolo si no existe). Usa \\n para saltos de línea. Úsala para 'añade X al archivo Y', 'agrega una línea a Y'. ACCIÓN DESTRUCTIVA, requiere confirmación.",
+    "create_file": "Crea o sobrescribe un archivo de texto (workspace, Documentos, Descargas, Escritorio). Para 'crea un archivo', 'escribe en X', 'guarda esto'. NO para notas persistentes (usa add_note). ACCIÓN DESTRUCTIVA si sobrescribe, requiere confirmación.",
+    "append_file": "Añade texto al final de un archivo (creándolo si no existe). Para 'añade X al archivo Y', 'agrega una línea a Y'. Usa \\n para saltos de línea. ACCIÓN DESTRUCTIVA, requiere confirmación.",
     "read_file": "Lee el contenido de un archivo de texto en las carpetas permitidas. Úsala para 'lee X', 'qué dice X', 'muéstrame X'.",
     "delete_file": "Borra un archivo de las carpetas permitidas (workspace, Documentos, Descargas, etc.). ACCIÓN DESTRUCTIVA, requiere confirmación. Úsala para 'borra X', 'elimina X'.",
     "list_files": "Lista los archivos del sandbox workspace/. Úsala para 'qué archivos tengo', 'lista mis archivos', 'muéstrame el workspace'.",
@@ -38,7 +38,7 @@ TOOL_DESCRIPTIONS = {
     "get_date": "Devuelve la fecha actual y el día de la semana en español. Úsala para 'qué día es', 'qué fecha es', 'qué día de la semana es'.",
     "set_user_name": "Guarda el nombre del usuario para personalizar. Úsala para 'llámame X', 'mi nombre es X', 'me llamo X'.",
     "search_files": "Busca archivos y/o carpetas por nombre en carpetas permitidas (workspace, Documentos, Descargas, Escritorio, etc.). kind='files'|'dirs'|'both' (default files). Soporta filtros de fecha. Úsala para 'busca el archivo/carpeta X', 'encuéntrame la carpeta Y'. Devuelve lista con nombre, ruta, tipo y fechas.",
-    "youtube_search": "Busca videos en YouTube usando la YouTube Data API v3 (requiere YOUTUBE_API_KEY en .env). Devuelve resultados estructurados: título, canal, duración, URL, vistas (3 por defecto). Úsala para 'busca en YouTube X', 'encuentra videos de X'. Luego puedes abrir el elegido con browser_action navigate a la URL.",
+    "youtube_search": "Busca videos en YouTube (Data API v3, requiere YOUTUBE_API_KEY). Devuelve título, canal, duración, URL, vistas (3 por defecto). Para 'busca X', 'encuentra X', 'qué hay de X'. NO abre nada. El usuario decidirá cuál abrir con 'pon el primero', 'abre el segundo', etc.",
     "youtube_auth": "Inicia autorización OAuth de YouTube (abre navegador y espera callback local). Requiere YOUTUBE_CLIENT_ID/YOUTUBE_CLIENT_SECRET en .env. Úsala cuando el usuario diga 'autoriza YouTube', 'conecta mi YouTube', 'inicia sesión en YouTube para playlists'.",
     "youtube_my_playlists": "Lista las playlists de MI cuenta de YouTube (requiere youtube_auth previo). Úsala para 'muestra mis playlists', 'qué playlists tengo en YouTube'.",
     "youtube_playlist_items": "Lista los videos de una playlist de YouTube por playlist_id (requiere youtube_auth). Úsala después de youtube_my_playlists para ver el contenido de una playlist.",
@@ -48,15 +48,15 @@ TOOL_DESCRIPTIONS = {
     "run_script": "Ejecuta un script Python (.py) dentro de workspace/. Solo si EXECUTE_SCRIPTS=1. Requiere confirmación. Úsala para automatizar tareas de archivos (editar Word/Excel, procesar texto, etc.).",
     "read_document": "Lee y extrae el texto de un documento (.docx, .pdf, .xlsx, .pptx, .txt, .csv, etc.). Úsala para resumir, responder preguntas sobre el contenido, o contar cosas. Devuelve el texto extraído (truncado si es muy largo).",
     "edit_document": "Edita un documento con precisión: replace (reemplazar texto), delete_paragraph (borrar párrafo que contenga un texto), set_cell (modificar celda de Excel: sheet, cell, value). Crea copia .bak antes. ACCIÓN DESTRUCTIVA, requiere confirmación. Úsala para 'borra el título de X', 'reemplaza Y por Z en X', 'pon 5 en A1 de X'.",
-    "system_power": "Control de energía del sistema: lock (bloquear sesión), sleep (suspender/hibernar, también 'duerme'), shutdown (apagar en 30s, también 'apaga'), restart (reiniciar en 30s, también 'reinicia'), cancel (cancelar apagado/reinicio). ACCIÓN DESTRUCTIVA, requiere confirmación. Solo si SYSTEM_POWER=1.",
-    "system_volume": "Controla el volumen del SISTEMA Windows (no el del video de YouTube). Acciones: up (subir), down (bajar), mute (silenciar/alternar), unmute (quitar silencio). steps indica cuántos pasos de ~2% (default 5 ≈ 10%). Úsala para 'sube el volumen', 'baja el volumen', 'silencia el PC', 'pon el volumen a la mitad' (calcula steps). No requiere confirmación.",
+    "system_power": "Control de energía del sistema: lock, sleep (duerme), shutdown (apaga en 30s, 'apaga'), restart (reinicia en 30s, 'reinicia'), cancel. ACCIÓN DESTRUCTIVA, requiere confirmación. Solo si SYSTEM_POWER=1.",
+    "system_volume": "Controla el volumen del SISTEMA Windows (no el video de YouTube): up, down, mute, unmute. steps = pasos de ~2% (default 5 ≈ 10%). Para 'sube el volumen', 'baja el volumen', 'silencia el PC'. No requiere confirmación.",
     "window_action": "Acciones de ventana: minimize_all (minimizar todo), snap_left (ajustar izquierda), snap_right (ajustar derecha), maximize (maximizar), close_active (cerrar ventana activa), close_tab (cerrar pestaña activa con Ctrl+W). ACCIÓN DESTRUCTIVA para close_active/close_tab. Úsala para 'organiza las ventanas', 'minimiza todo', 'cierra la pestaña'.",
     "window_target": "Minimiza, maximiza, restaura, enfoca o cierra una ventana por su título (o parte). Úsala para 'minimiza la ventana de Chrome', 'maximiza Word', 'cierra la ventana de Spotify'.",
     "close_tab_by_title": "EXPERIMENTAL: intenta cerrar una pestaña de navegador por su título usando UI Automation. Úsala para 'cierra la pestaña de YouTube'.",
     "close_tabs_except": "EXPERIMENTAL: cierra todas las pestañas de navegador excepto las que contengan el texto indicado. Úsala para 'cierra todas las pestañas menos la de kosmi', 'cierra todo menos YouTube'.",
     "close_tabs": "EXPERIMENTAL: cierra varias pestañas de navegador por sus títulos. Úsala para 'cierra las pestañas de YouTube y Reddit'.",
     "open_tab": "Abre una nueva pestaña en el navegador. Si se da URL, la abre en esa pestaña. Úsala para 'abre una pestaña', 'abre google.com en una pestaña'.",
-    "browser_action": "Automatización de navegador vía CDP (Chrome/Edge con --remote-debugging-port). Acciones: list_pages, switch_tab(index o text), navigate(url, nueva pestaña), get_text, click(text/selector, index opcional), type(selector,text), press_key(text, ej. Enter), screenshot, skip_ad (omitir anuncio de YouTube), video_control (text: play, pause, toggle, next, prev, volume_up, volume_down, mute, unmute, fullscreen, seek_forward, seek_back, restart, status). Para YouTube: navigate a https://www.youtube.com, type(selector='input[name=\"search_query\"]', text=query), press_key('Enter'), espera unos segundos, get_text para ver resultados, luego click(selector='a#video-title', index=N) o click(selector='a#video-title:has-text(\"texto\")') para abrir un video específico. Requiere navegador lanzado con --remote-debugging-port=9222 y playwright instalado. Con BROWSER_AUTOMATION=1 se ejecutan sin confirmación por voz. NO usar para abrir una app o sitio simple: para eso usa open_app. Solo para acciones dentro de una página ya abierta.",
+    "browser_action": "Automatización de navegador vía CDP (Chrome/Edge con --remote-debugging-port=9222). Acciones: list_pages, switch_tab, navigate(url), get_text, click, type, press_key, screenshot, skip_ad, video_control (play, pause, toggle, next, prev, volume_up, volume_down, mute, unmute, fullscreen, seek_forward, seek_back, restart, status). Para YouTube: usa navigate(url) con la URL de un video ya buscado; el usuario te dirá cuál abrir ('pon el primero', 'abre el segundo'). Requiere BROWSER_AUTOMATION=1. NO buscar: para eso usa youtube_search. NO abrir app/sitio simple: usa open_app.",
 }
 
 _ollama_available_cache = {"value": None}
@@ -480,3 +480,161 @@ def tools_to_openai(registry: dict) -> list:
             }
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Gemini Live: Function Calling
+# ---------------------------------------------------------------------------
+# Gemini rechaza varias claves de JSON Schema que OpenAI tolera. La conversion
+# trabaja siempre sobre una copia: TOOL_REGISTRY sigue intacto para la cascada.
+
+_GEMINI_DROP_KEYS = {
+    "additionalProperties",
+    "$schema",
+    "$id",
+    "$ref",
+    "$defs",
+    "definitions",
+    "default",
+    "oneOf",
+    "const",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+}
+_GEMINI_ALLOWED_FORMATS = {"enum", "date-time"}
+_GEMINI_TYPE_NAMES = {
+    "object": "OBJECT",
+    "string": "STRING",
+    "array": "ARRAY",
+    "number": "NUMBER",
+    "integer": "INTEGER",
+    "boolean": "BOOLEAN",
+    "null": "NULL",
+}
+
+
+def _gemini_type(value):
+    """Normaliza `type`. Devuelve (tipo_upper, es_nullable)."""
+    if isinstance(value, list):
+        non_null = [v for v in value if isinstance(v, str) and v.lower() != "null"]
+        base = non_null[0] if non_null else "string"
+        return _GEMINI_TYPE_NAMES.get(base.lower(), "STRING"), len(non_null) != len(value)
+    if isinstance(value, str):
+        return _GEMINI_TYPE_NAMES.get(value.lower(), "STRING"), False
+    return None, False
+
+
+def _gemini_clean_node(node: dict) -> dict:
+    if not isinstance(node, dict):
+        return {"type": "OBJECT"}
+
+    # oneOf: homogeneo -> colapsa a `type`; heterogeneo -> anyOf (soportado).
+    variants = None
+    raw_one_of = node.get("oneOf")
+    if isinstance(raw_one_of, list) and raw_one_of:
+        cleaned = [_gemini_clean_node(v) for v in raw_one_of if isinstance(v, dict)]
+        types_seen = {v.get("type") for v in cleaned if v.get("type")}
+        if cleaned and len(types_seen) == 1:
+            first = cleaned[0]
+            node = {k: v for k, v in node.items() if k != "oneOf"}
+            node.setdefault("type", first["type"])
+        elif cleaned:
+            node = {k: v for k, v in node.items() if k != "oneOf"}
+            variants = cleaned
+
+    out = {}
+    raw_required = []
+    for key, value in node.items():
+        if key in _GEMINI_DROP_KEYS:
+            continue
+
+        if key == "type":
+            type_name, nullable = _gemini_type(value)
+            if type_name:
+                out["type"] = type_name
+            if nullable:
+                out["nullable"] = True
+            continue
+
+        if key == "format":
+            if isinstance(value, str) and value in _GEMINI_ALLOWED_FORMATS:
+                out["format"] = value
+            continue
+
+        if key == "properties" and isinstance(value, dict):
+            out["properties"] = {
+                str(prop): _gemini_clean_node(schema) for prop, schema in value.items()
+            }
+            continue
+
+        if key in ("items", "anyOf", "allOf"):
+            if key == "items" and isinstance(value, dict):
+                out["items"] = _gemini_clean_node(value)
+            elif isinstance(value, list):
+                out[key] = [_gemini_clean_node(v) for v in value if isinstance(v, dict)]
+            continue
+
+        if key == "required" and isinstance(value, list):
+            raw_required = [str(r) for r in value]
+            continue
+
+        if key == "enum" and isinstance(value, list):
+            out["enum"] = [str(v) if not isinstance(v, str) else v for v in value]
+            continue
+
+        out[key] = value
+
+    if variants:
+        out["anyOf"] = variants
+
+    if raw_required:
+        props = out.get("properties") or {}
+        filtered = [name for name in raw_required if name in props]
+        if filtered:
+            out["required"] = filtered
+
+    # Gemini necesita un tipo (o anyOf) en cada nodo.
+    if "type" not in out:
+        if "anyOf" in out:
+            pass
+        elif "properties" in out:
+            out["type"] = "OBJECT"
+        elif "enum" in out:
+            out["type"] = "STRING"
+        else:
+            out["type"] = "OBJECT"
+
+    return out
+
+
+def sanitize_gemini_schema(schema: dict) -> dict:
+    """Copia un JSON Schema y elimina lo que Gemini no soporta. No muta el origen."""
+    import copy
+
+    if not isinstance(schema, dict) or not schema:
+        return {"type": "OBJECT", "properties": {}}
+    cleaned = _gemini_clean_node(copy.deepcopy(schema))
+    if cleaned.get("type") == "OBJECT" and "properties" not in cleaned:
+        cleaned["properties"] = {}
+    return cleaned
+
+
+def tools_to_gemini(registry: dict) -> list:
+    """Convierte TOOL_REGISTRY a FunctionDeclarations de Gemini Live.
+
+    Devuelve dicts listos para:
+        types.Tool(function_declarations=llm.tools_to_gemini(TOOL_REGISTRY))
+    """
+    declarations = []
+    for name, spec in registry.items():
+        description = spec.get("description") or TOOL_DESCRIPTIONS.get(name) or f"Tool: {name}"
+        declarations.append(
+            {
+                "name": name,
+                "description": description,
+                "parameters": sanitize_gemini_schema(spec.get("schema")),
+            }
+        )
+    return declarations

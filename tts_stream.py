@@ -686,6 +686,10 @@ class StreamingTTS:
                             pass
                         _drain_completed()
                     break
+                # Cada item es una frase ya extraida: sin este espacio se pegan
+                # palabras en la frontera ("vez" + "que" -> "vezque").
+                if buf and item and not buf[-1].isspace() and not item[0].isspace():
+                    buf += " "
                 buf += item
                 phrases, buf = self._extract_phrases(buf)
                 for p in phrases:
