@@ -1531,7 +1531,7 @@ async def run(args) -> int:
         stop_event = asyncio.Event()
         try:
             try:
-                manager, session = await _open_session(client, args.model, configs)
+                manager, session, current_cfg_tuple = await _open_session(client, args.model, configs)
             except Exception as exc:
                 if _is_language_error(exc) and not language_retried:
                     language_retried = True
@@ -1550,8 +1550,7 @@ async def run(args) -> int:
                 flush=True,
             )
             manager_ref = {"manager": manager}
-            # Guardar el config tuple actual (incluye vad_active)
-            current_cfg_tuple = configs[0]
+            # current_cfg_tuple ya viene de _open_session (incluye vad_active)
 
             await asyncio.wait_for(
                 _converse(
