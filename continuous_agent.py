@@ -1,13 +1,22 @@
-"""Modo Continuo JARVIS (Agente Operativo).
+"""Modo Continuo JARVIS (Agente Operativo) - con Live + Fallback Cascade.
 
 Bucle: IDLE (wake word opcional) -> RECORDING (VAD) -> PROCESSING (LLM) ->
 SPEAKING (TTS), con soporte de barge-in desactivado por defecto (sin AEC).
+
+NUEVO (Fase 4): modo `live` que usa Gemini Live API (audio-audio) con
+LiveToolBridge. Si Live falla al conectar, cae o se deshabilita,
+recae automaticamente en la cascada original (STT -> LLM -> TTS)
+manteniendo wake-word, barge-in local y confirmaciones por voz.
 """
+import io
 import logging
 import os
+import queue
 import re
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import sounddevice as sd
@@ -16,11 +25,48 @@ import agent
 import config
 import tts_stream
 import voice
+import prompts
+
+
+class _QuietSttStream(io.TextIOBase):
+    """Filtra solo el aviso repetitivo de STT y deja pasar el resto de logs.
+
+    Igual que el de live_spike.py: evita spam "STT: usando nube..." en modo dormido.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._skip_newline = False
+
+    def write(self, text):
+        if self._skip_newline:
+            self._skip_newline = False
+            if text in ("\n", "\r\n"):
+                return len(text)
+        if "STT: usando nube" in text:
+            self._skip_newline = not text.endswith("\n")
+            return len(text)
+        return self._stream.write(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
 
 logger = logging.getLogger(__name__)
 
 WAKE_THRESHOLD = float(os.environ.get("WAKE_THRESHOLD") or 0.5)
 FRAME_SAMPLES = 1280  # 80ms at 16kHz (openwakeword frame size)
+
+LIVE_FALLBACK_CASCADE = (os.environ.get("LIVE_FALLBACK_CASCADE", "1")).lower() in {"1", "true", "yes", "on"}
+LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL") or "gemini-2.5-flash-native-audio-preview-12-2025"
+LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE") or "Puck"
+LIVE_SILENCE_MS = int(os.environ.get("LIVE_SILENCE_MS", "330"))
+LIVE_PREFIX_MS = int(os.environ.get("LIVE_PREFIX_MS", "140"))
+LIVE_MIN_RMS = float(os.environ.get("LIVE_MIN_RMS", "750"))
+LIVE_GRACE = float(os.environ.get("LIVE_GRACE", "2.5"))
+LIVE_COOLDOWN = float(os.environ.get("LIVE_COOLDOWN", "0.30"))
 
 
 def _env_float(name, default):
@@ -58,7 +104,6 @@ def _is_echo_enabled():
 
 
 def _is_echo(text: str, last_response: str, since_tts=None) -> bool:
-    """Heurística anti-eco (solo si ECHO_FILTER=1)."""
     if not _is_echo_enabled():
         return False
     if since_tts is None or since_tts > _env_float("ECHO_WINDOW_S", 2.0):
@@ -84,24 +129,21 @@ def _clean_for_tts(text: str) -> str:
     t = re.sub(r"```.*?```", " ", text, flags=re.S)
     t = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", t)
     t = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", t)
-    for ch in ("*", "_", "`", "#"):
+    t = re.sub(r"https?://\S+", " un enlace ", t)
+    t = re.sub(r"\b(?:timeout|traceback|stack\s*trace)\b", " tiempo de espera ", t, flags=re.I)
+    for ch in ("*", "_", "`", "#", '"', "“", "”", "‘", "’", "«", "»"):
         t = t.replace(ch, " ")
-    # Eliminar emojis básicos
     t = re.sub(r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF]", " ", t)
     return " ".join(t.split())
 
 
 def _spoken_text(text: str) -> str:
-    """Versión para TTS: lee listas cortas, resume las largas."""
     if not text:
         return ""
     text = text.strip()
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    # Detectar lista (3+ líneas que parecen nombres de archivo)
     if len(lines) >= 4:
-        # Primera línea suele ser el resumen ("Encontré varios archivos...")
         head = lines[0]
-        # Extraer nombres de archivo del resto (sin viñetas ni guiones)
         names = []
         for ln in lines[1:]:
             n = ln.lstrip("-*• ").strip()
@@ -115,10 +157,8 @@ def _spoken_text(text: str) -> str:
                 % (head, ", ".join(names[:3]), len(names) - 3)
             )
         return spoken
-    # Texto corto: hablar todo
     if len(text) <= 180:
         return _clean_for_tts(text)
-    # Texto largo: primera frase + aviso
     import re
 
     m = re.search(r"[.!?]\s", text)
@@ -133,62 +173,21 @@ def _spoken_text(text: str) -> str:
     return spoken
 
 
-_SLEEP_RE = re.compile(
-    r"\b(?:mochi\b.*\b(?:a\s+dormir|a\s+mimir|du[eé]rme(?:te)?|vete\s+a\s+dormir|descansa)|(?:a\s+dormir|a\s+mimir|du[eé]rme(?:te)?)\b.*\bmochi)\b",
-    re.IGNORECASE,
-)
-_SLEEP_SHORT_RE = re.compile(
-    r"^\s*(?:oye\s+)?(?:mochi[,\s]+)?(?:ya\s+)?(?:puedes\s+)?(?:a\s+dormir|a\s+mimir|du[eé]rme(?:te)?|vete\s+a\s+dormir|descansa)\b",
-    re.IGNORECASE,
-)
-_WAKE_RE = re.compile(
-    r"\b(?:mochi\b.*\b(?:despi[eé]rta(?:te)?|lev[aá]nta(?:te)?|arriba|ya\s+puedes\s+escuchar)|(?:despi[eé]rta(?:te)?|lev[aá]nta(?:te)?|arriba)\b.*\bmochi)\b",
-    re.IGNORECASE,
-)
-_WAKE_SHORT_RE = re.compile(
-    r"^\s*(?:oye\s+)?(?:mochi[,\s]+)?(?:despi[eé]rta(?:te)?|lev[aá]nta(?:te)?|arriba)\b",
-    re.IGNORECASE,
-)
-# Para cuando ya está despierta: solo un saludo de despertar aislado,
-# no "levanta el volumen" ni "mochi, arriba la música".
-_WAKE_ALONE_RE = re.compile(
-    r"^\s*[¿¡]?\s*(?:oye\s*[,:]?\s*)?(?:mochi\s*[,:]?\s*)?(?:ya\s+)?"
-    r"(?:despi[eé]rta(?:te)?|lev[aá]nta(?:te)?|arriba|ya\s+puedes\s+escuchar)"
-    r"(?:\s+por\s+favor)?\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
+# Usar las funciones y regex compartidas de prompts.py
+_is_sleep_command = prompts.is_sleep_command
+_is_wake_command = prompts.is_wake_command
+_is_wake_when_awake = prompts._is_wake_when_awake  # type: ignore[attr-defined]
 
-
-def _is_sleep_command(text: str) -> bool:
-    t = (text or "").strip()
-    if not t:
-        return False
-    if _SLEEP_RE.search(t):
-        return True
-    # Aceptar comandos cortos directos ("a dormir", "duérmete", "puedes dormir ya")
-    if len(t) <= 60 and bool(_SLEEP_SHORT_RE.search(t)):
-        return True
-    # Fallback para frases cortas tipo "ahora puedes dormir", "ya duerme"
-    return len(t) <= 40 and bool(re.search(r"\b(?:a\s+dormir|a\s+mimir|du[eé]rme(?:te)?|dormir|descansa)\b", t, re.I))
-
-
-def _is_wake_command(text: str) -> bool:
-    t = (text or "").strip()
-    if not t:
-        return False
-    if _WAKE_RE.search(t):
-        return True
-    return len(t) <= 60 and bool(_WAKE_SHORT_RE.search(t))
-
-
-def _is_wake_when_awake(text: str) -> bool:
-    """True solo si el texto es un saludo de despertar aislado."""
-    t = (text or "").strip()
-    return bool(t) and bool(_WAKE_ALONE_RE.match(t))
+# Re-export regex para compatibilidad con código existente
+_SLEEP_RE = prompts._SLEEP_RE
+_SLEEP_SHORT_RE = prompts._SLEEP_SHORT_RE
+_WAKE_RE = prompts._WAKE_RE
+_WAKE_SHORT_RE = prompts._WAKE_SHORT_RE
+_WAKE_ALONE_RE = prompts._WAKE_ALONE_RE
+_WAKE_JUST_MOCHI_RE = prompts._WAKE_JUST_MOCHI_RE
 
 
 def _preload_tts(phrases):
-    """Carga primero el modelo Piper y después las frases, en un solo hilo."""
     try:
         if tts_stream._tts_backend_name() == "piper":
             tts_stream._get_piper_voice()
@@ -198,7 +197,11 @@ def _preload_tts(phrases):
 
 
 class ContinuousAgent:
-    def __init__(self):
+    def __init__(self, mode: str = "cascade"):
+        """
+        mode: "cascade" (STT->LLM->TTS clásico) | "live" (Gemini Live audio-audio)
+        """
+        self.mode = mode
         self.state = "IDLE"
         self.sleeping = False
         self._stop = threading.Event()
@@ -216,6 +219,26 @@ class ContinuousAgent:
         self.wake_threshold = _env_float("WAKE_THRESHOLD", WAKE_THRESHOLD)
         WAKE_THRESHOLD = self.wake_threshold
 
+        # Live mode
+        self._live_session = None
+        self._live_bridge = None
+        self._live_thread = None
+        self._live_loop = None
+        self._live_ready = threading.Event()
+        self._live_error = None
+        self._live_mic_thread = None
+        self._live_mic_stop = threading.Event()
+        self._live_transcripts = queue.Queue()
+        # Sonda de wake: ThreadPoolExecutor con max_workers=1 + cola acotada
+        self._live_wake_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-wake")
+        self._live_wake_queue = queue.Queue(maxsize=2)  # evita acumulación de sondas
+        self._live_probe = {"buf": bytearray(), "busy": False}
+        # Health-check de sesión Live
+        self._live_health_check_ts = 0.0
+
+    # ------------------------------------------------------------------
+    # Wake word
+    # ------------------------------------------------------------------
     def _init_wake_model(self):
         try:
             from openwakeword.model import Model
@@ -272,6 +295,9 @@ class ContinuousAgent:
             except Exception:
                 pass
 
+    # ------------------------------------------------------------------
+    # Barge-in monitor (cascade mode)
+    # ------------------------------------------------------------------
     def _barge_monitor(self):
         import webrtcvad
 
@@ -325,6 +351,358 @@ class ContinuousAgent:
             self._barge_thread.join(timeout=1)
         self._barge_thread = None
 
+    # ------------------------------------------------------------------
+    # Live mode
+    # ------------------------------------------------------------------
+    def _start_live_session(self) -> bool:
+        """Arranca LiveSession + LiveToolBridge en hilo aparte. Returns True si ok."""
+        try:
+            from live_session import LiveSession
+            from live_tools import LiveToolBridge
+        except Exception as e:
+            logger.error("No se pudo importar live_session/live_tools: %s", e)
+            return False
+
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            logger.error("Falta GEMINI_API_KEY para modo live")
+            return False
+
+        self._live_error = None
+        self._live_ready.clear()
+
+        def _live_thread():
+            import asyncio
+
+            loop = asyncio.new_event_loop()
+            self._live_loop = loop
+            asyncio.set_event_loop(loop)
+
+            async def _run():
+                try:
+                    holder = {"send": None}
+
+                    def _send_later(call_id, name, payload):
+                        sender = holder.get("send")
+                        if sender is not None:
+                            try:
+                                sender(call_id, name, payload)
+                            except Exception:
+                                pass
+
+                    bridge = LiveToolBridge(_send_later)
+                    declarations = bridge.declarations
+                    self._live_bridge = bridge
+
+                    session = LiveSession(
+                        model=LIVE_MODEL,
+                        system_instruction=prompts.get_continuous_agent_prompt(),
+                        tools=declarations,
+                        voice=LIVE_VOICE,
+                        language=prompts.get_live_language() or None,
+                        silence_ms=LIVE_SILENCE_MS,
+                        prefix_ms=LIVE_PREFIX_MS,
+                        api_key=api_key,
+                        on_audio=self._on_live_audio,
+                        on_transcript=self._on_live_transcript,
+                        on_tool_call=lambda n, a, c: bridge.on_tool_call(n, a, c),
+                        on_interrupt=self._on_live_interrupt,
+                        on_error=self._on_live_error,
+                        max_reconnects=3,
+                    )
+
+                    def _send_tool_result(call_id, name, payload):
+                        holder["send"](call_id, name, payload)
+
+                    holder["send"] = _send_tool_result
+                    session.start()
+                    self._live_session = session
+                    self._live_ready.set()
+                    logger.info("LiveSession conectado")
+
+                    # Mantener vivo hasta stop
+                    while not self._stop.is_set() and session.is_connected:
+                        await asyncio.sleep(0.5)
+
+                except Exception as e:
+                    self._live_error = e
+                    logger.exception("Live session error: %s", e)
+                    self._live_ready.set()
+                finally:
+                    self._live_session = None
+                    self._live_bridge = None
+
+            try:
+                loop.run_until_complete(_run())
+            except Exception:
+                pass
+            finally:
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                loop.close()
+
+        self._live_thread = threading.Thread(target=_live_thread, name="gemini-live", daemon=True)
+        self._live_thread.start()
+
+        if not self._live_ready.wait(timeout=25):
+            logger.error("Timeout conectando LiveSession")
+            return False
+        if self._live_error:
+            logger.error("LiveSession error: %s", self._live_error)
+            return False
+        return True
+
+    def _stop_live_session(self):
+        self._stop_live_mic()
+        if self._live_session is not None:
+            try:
+                self._live_session.close(timeout=8)
+            except Exception:
+                pass
+        if self._live_bridge is not None:
+            try:
+                self._live_bridge.close()
+            except Exception:
+                pass
+        if self._live_thread and self._live_thread.is_alive():
+            self._live_thread.join(timeout=5)
+
+    def _on_live_audio(self, pcm: bytes, rate: int):
+        """Callback de audio 24 kHz desde LiveSession."""
+        try:
+            voice.feed_live_audio(pcm)
+        except Exception:
+            pass
+
+    def _on_live_transcript(self, role: str, text: str, final: bool):
+        """Callback de transcripciones (user/assistant)."""
+        if role == "user" and final:
+            # Ignorar eco corto si estábamos hablando
+            if self._tts_end_ts and (time.monotonic() - self._tts_end_ts) < 1.0:
+                if len(text.strip()) < 6:
+                    return
+            print(f"TU> {text}", flush=True)
+            self._live_transcripts.put(text)
+        elif role == "assistant" and final:
+            print(f"MOCHI> {text}", flush=True)
+
+    def _on_live_interrupt(self, reason: str):
+        """Callback de interrupción (server o local)."""
+        logger.info("Live interrupt: %s", reason)
+        voice.cancel_tts()
+
+    def _on_live_error(self, exc: Exception):
+        logger.error("Live session error: %s", exc)
+        self._live_error = exc
+
+    # ------------------------------------------------------------------
+    # Micro del modo Live (envio continuo + modo dormido)
+    # ------------------------------------------------------------------
+    def _start_live_mic(self):
+        if self._live_mic_thread is not None and self._live_mic_thread.is_alive():
+            return
+        self._live_mic_stop.clear()
+        self._live_mic_thread = threading.Thread(
+            target=self._live_mic_loop, name="live-mic", daemon=True
+        )
+        self._live_mic_thread.start()
+
+    def _stop_live_mic(self):
+        self._live_mic_stop.set()
+        t = self._live_mic_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
+        self._live_mic_thread = None
+
+    def _live_mic_loop(self):
+        try:
+            stream = sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480)
+            stream.start()
+        except Exception as e:
+            logger.exception("No se pudo abrir el micro del modo Live: %s", e)
+            return
+        try:
+            while not self._live_mic_stop.is_set():
+                try:
+                    data, _ = stream.read(480)
+                except Exception:
+                    time.sleep(0.05)
+                    continue
+                if data is None or data.shape[0] < 480:
+                    continue
+                pcm = data.astype("int16").tobytes()
+                if self.sleeping:
+                    # Dormido: no viaja audio a Gemini; solo sonda local.
+                    self._live_wake_probe(pcm)
+                    continue
+                sess = self._live_session
+                if sess is None:
+                    time.sleep(0.05)
+                    continue
+                sess.send_audio(pcm)
+        finally:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def _live_wake_probe(self, pcm: bytes):
+        probe = self._live_probe
+        if probe["busy"]:
+            return
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        if rms < 500:
+            probe["buf"].clear()
+            return
+        probe["buf"].extend(pcm)
+        if len(probe["buf"]) < int(16000 * 2 * 1.8):
+            return
+        data = bytes(probe["buf"])
+        probe["buf"].clear()
+        probe["busy"] = True
+        # Usar ThreadPoolExecutor con max_workers=1 y cola acotada
+        try:
+            self._live_wake_queue.put_nowait(data)
+        except queue.Full:
+            probe["busy"] = False  # cola llena, descartar sonda
+            return
+        self._live_wake_executor.submit(self._live_wake_probe_worker, data)
+
+    def _live_wake_probe_worker(self, pcm: bytes):
+        import tempfile
+        import wave
+
+        try:
+            fd, path = tempfile.mkstemp(prefix="mochi_wake_", suffix=".wav")
+            os.close(fd)
+            try:
+                with wave.open(path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(pcm)
+                # Filtrar stdout para evitar spam "STT: usando nube..." en modo dormido
+                old_stdout = sys.stdout
+                if old_stdout is not None:
+                    sys.stdout = _QuietSttStream(old_stdout)
+                try:
+                    ok, text, _err = voice.transcribe_file(path)
+                finally:
+                    if old_stdout is not None:
+                        sys.stdout = old_stdout
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if ok and text and _is_wake_command(text):
+                print("[WAKE] %s" % text.strip(), flush=True)
+                self._set_live_dormant(False)
+                # Desbloquear _wait_live_transcript poniendo un token especial
+                try:
+                    self._live_transcripts.put_nowait("__WAKE__")
+                except queue.Full:
+                    pass
+                try:
+                    voice.speak_text("Ya estoy despierta. ¿En qué te ayudo?")
+                except Exception:
+                    pass
+        except Exception:
+            logger.debug("Sonda de despertar falló", exc_info=True)
+        finally:
+            self._live_probe["busy"] = False
+            try:
+                self._live_wake_queue.get_nowait()
+            except queue.Empty:
+                pass
+
+    def _set_live_dormant(self, dormant: bool):
+        self.sleeping = dormant
+        self._live_probe["buf"].clear()
+        sess = self._live_session
+        if sess is not None:
+            try:
+                sess.set_mic_muted(dormant)
+            except Exception:
+                logger.debug("No se pudo cambiar mute del micro Live", exc_info=True)
+        if not dormant:
+            # Al despertar, si la sesión Live está muerta, reiniciarla
+            if self._live_session is None or not self._live_session.is_connected():
+                logger.info("Sesión Live no disponible al despertar; reiniciando...")
+                self._restart_live_session()
+
+    def _restart_live_session(self):
+        """Reinicia la sesión Live (cerrando la anterior si existe).
+        
+        Limpieza completa: micrófono, colas, bridge, session, thread, loop.
+        """
+        # 1. Detener micrófono ANTES de cerrar sesión
+        self._stop_live_mic()
+        
+        # 2. Cerrar sesión y bridge de forma segura
+        session = self._live_session
+        bridge = self._live_bridge
+        self._live_session = None
+        self._live_bridge = None
+        
+        if session is not None:
+            try:
+                session.close(timeout=8)
+            except Exception as e:
+                logger.debug("Error cerrando LiveSession: %s", e)
+        
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception as e:
+                logger.debug("Error cerrando LiveToolBridge: %s", e)
+        
+        # 3. Esperar thread del loop de eventos con timeout
+        thread = self._live_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+        
+        # 4. Cerrar loop de eventos si existe
+        loop = self._live_loop
+        if loop is not None:
+            try:
+                # Programar cierre en el loop si aún está vivo
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(loop.stop)
+            except Exception as e:
+                logger.debug("Error deteniendo loop: %s", e)
+        self._live_loop = None
+        
+        # 5. Limpiar colas de transcripciones y sonda
+        try:
+            while not self._live_transcripts.empty():
+                self._live_transcripts.get_nowait()
+        except Exception:
+            pass
+        try:
+            while not self._live_wake_queue.empty():
+                self._live_wake_queue.get_nowait()
+        except Exception:
+            pass
+        self._live_probe["buf"].clear()
+        self._live_probe["busy"] = False
+        
+        # 6. Intentar iniciar nueva sesión
+        if self._start_live_session():
+            self._start_live_mic()
+            logger.info("Sesión Live reiniciada tras despertar")
+            return True
+        else:
+            logger.error("No se pudo reiniciar la sesión Live tras despertar")
+            return False
+
+    # ------------------------------------------------------------------
+    # Cascade mode (original)
+    # ------------------------------------------------------------------
     def _listen_once(self, timeout=None):
         prev = voice.INITIAL_TIMEOUT_S
         if timeout is not None:
@@ -362,7 +740,6 @@ class ContinuousAgent:
         return text
 
     def _stream_response(self, text, barge=False):
-        """Procesa con LLM. Alimenta TTS incrementalmente desde on_chunk."""
         tts_enabled = (os.environ.get("CONTINUOUS_TTS") or config.get_env("CONTINUOUS_TTS") or "1").lower() in {"1", "true", "yes", "on"}
         voice.reset_tts_cancel()
         player = None
@@ -454,10 +831,8 @@ class ContinuousAgent:
             cached_here = (spoken_chars == 0 and spoken_final.strip()
                            and tts_stream.get_cached(spoken_final.strip(), voice=voice_name) is not None)
             if cached_here:
-                # La frase está en caché: NO alimentar el stream; se reproduce abajo.
                 text_to_feed = ""
             elif spoken_chars == 0 and spoken_final.strip():
-                # Sin alimentacion incremental (p. ej. fast path): alimentar todo
                 text_to_feed = spoken_final
                 tts_buf = text_to_feed
             else:
@@ -557,7 +932,6 @@ class ContinuousAgent:
                         print("Tu: %s" % t2, flush=True)
                         self._stream_response(t2, barge=False)
 
-        # Ventana de seguimiento solo con wake word
         wake_enabled = os.environ.get("WAKE_WORD_ENABLED", "0").lower() in {"1", "true", "yes", "on"}
         if wake_enabled:
             try:
@@ -586,13 +960,17 @@ class ContinuousAgent:
                             print("Tu: %s" % t2, flush=True)
                             self._stream_response(t2, barge=False)
 
+    # ------------------------------------------------------------------
+    # Run loop
+    # ------------------------------------------------------------------
     def run(self):
         wake_enabled = os.environ.get("WAKE_WORD_ENABLED", "0").lower() in {"1", "true", "yes", "on"}
         try:
             voice.INITIAL_TIMEOUT_S = _env_float("CONTINUOUS_INITIAL_TIMEOUT", 4.0)
         except (TypeError, ValueError):
             voice.INITIAL_TIMEOUT_S = 4.0
-        # Pre-cargar frases cortas en cache (daemon) si TTS_PHRASE_CACHE=1
+
+        # Pre-cargar frases cortas en cache
         try:
             import tools as _tools
 
@@ -602,15 +980,24 @@ class ContinuousAgent:
             for app in _tools._load_apps().values():
                 for a in app.get("alias", []):
                     phrases.append("Abriendo %s." % a)
-            # Un solo hilo: primero el modelo y luego las frases, para que ninguna
-            # frase pague la carga de ~2.5 s de Piper.
             threading.Thread(target=_preload_tts, args=(phrases,), daemon=True).start()
         except Exception:
             pass
 
+        if self.mode == "live":
+            if not self._start_live_session():
+                if LIVE_FALLBACK_CASCADE:
+                    logger.warning("Live fallo: cayendo a modo cascade")
+                    print("[LIVE->CASCADE] Fallback a modo cascada...", flush=True)
+                    self.mode = "cascade"
+                else:
+                    print("No se pudo iniciar Live y fallback deshabilitado. Abortando.", flush=True)
+                    return
+            self._start_live_mic()
+
         if wake_enabled:
             if not self._init_wake_model():
-                print("No se pudo inicializar el wake word. Abortando modo continuo.")
+                print("No se pudo inicializar el wake word. Abortando modo continuo.", flush=True)
                 return
             self._wake_thread = threading.Thread(target=self._wake_loop, daemon=True)
             self._wake_thread.start()
@@ -621,6 +1008,17 @@ class ContinuousAgent:
 
         try:
             while not self._stop.is_set():
+                # Health-check periódico para modo live
+                if self.mode == "live" and not self._live_health_check():
+                    logger.warning("Health-check falló: intentando reiniciar sesión Live...")
+                    if not self._restart_live_session():
+                        if LIVE_FALLBACK_CASCADE:
+                            print("[LIVE->CASCADE] Health-check falló; fallback a cascade...", flush=True)
+                            self.mode = "cascade"
+                        else:
+                            logger.error("Health-check falló y fallback deshabilitado")
+                            break
+                
                 self.state = "IDLE"
                 if wake_enabled:
                     self._wake_event.wait(timeout=0.5)
@@ -637,14 +1035,34 @@ class ContinuousAgent:
 
                 # RECORDING
                 self.state = "LISTENING"
-                text = self._listen_once()
+                if self.mode == "live":
+                    # En live, el audio se maneja via LiveSession; solo esperamos transcripcion
+                    # o usamos un timeout para detectar silencio
+                    text = self._wait_live_transcript()
+                else:
+                    text = self._listen_once()
+
                 if not text:
+                    if self.mode == "live" and self._live_session is None and self._live_error is not None:
+                        if LIVE_FALLBACK_CASCADE:
+                            print("[LIVE->CASCADE] Sesión Live caída; fallback...", flush=True)
+                            self._stop_live_session()
+                            self.mode = "cascade"
+                    continue
+
+                # Token especial de despertar desde la sonda local
+                if text == "__WAKE__":
+                    # _set_live_dormant(False) ya se llamo desde la sonda;
+                    # solo continuamos el loop para escuchar el siguiente turno.
                     continue
 
                 # Comandos de sueño/despertar
                 if self.sleeping:
                     if _is_wake_command(text):
-                        self.sleeping = False
+                        if self.mode == "live":
+                            self._set_live_dormant(False)
+                        else:
+                            self.sleeping = False
                         msg = "Ya estoy aquí. ¿En qué te ayudo?"
                         print("[WAKE] %s" % msg, flush=True)
                         try:
@@ -657,16 +1075,22 @@ class ContinuousAgent:
                     continue
 
                 if _is_sleep_command(text):
-                    self.sleeping = True
+                    if self.mode == "live":
+                        self._set_live_dormant(True)
+                    else:
+                        self.sleeping = True
                     msg = "Me voy a dormir. Di 'Mochi, despierta' cuando me necesites."
                     print("[SLEEP] %s" % msg, flush=True)
+                    try:
+                        voice.cancel_tts()
+                    except Exception:
+                        pass
                     try:
                         voice.speak_text(msg)
                     except Exception:
                         pass
                     continue
 
-                # Ya está despierta: no gastar LLM en un saludo de despertar.
                 if _is_wake_when_awake(text):
                     msg = "Ya estoy despierta. ¿En qué te ayudo?"
                     print("[WAKE] %s" % msg, flush=True)
@@ -688,11 +1112,19 @@ class ContinuousAgent:
 
                 # PROCESSING + SPEAKING
                 try:
-                    self._handle_utterance(text)
+                    if self.mode == "live":
+                        self._handle_live_utterance(text)
+                    else:
+                        self._handle_utterance(text)
                     self._last_response_ts = time.monotonic()
                 except Exception as e:
                     logger.exception("Error en turno: %s", e)
                     print("[IDLE] Error en turno: %s" % e, flush=True)
+                    # Si falla en live y fallback habilitado, cambiar a cascade
+                    if self.mode == "live" and LIVE_FALLBACK_CASCADE:
+                        print("[LIVE->CASCADE] Error en live; fallback...", flush=True)
+                        self._stop_live_session()
+                        self.mode = "cascade"
                     time.sleep(1.0)
                     continue
 
@@ -707,4 +1139,85 @@ class ContinuousAgent:
                 self._wake_thread.join(timeout=2)
             if self._barge_thread and self._barge_thread.is_alive():
                 self._barge_thread.join(timeout=1)
+            if self.mode == "live":
+                self._stop_live_session()
+            self._stop_live_mic()
+            # Cerrar ThreadPoolExecutor de la sonda de wake
+            try:
+                self._live_wake_executor.shutdown(wait=True, timeout=2)
+            except Exception:
+                pass
             print("Recursos liberados. Adios.")
+
+    def _wait_live_transcript(self, timeout: float = 30.0) -> str | None:
+        """En modo live, espera la transcripcion final del usuario (callback -> cola).
+
+        Si la sesion Live se ha caido, retorna None rapidamente para que el loop
+        principal pueda detectar la caida y reconectar si es necesario.
+        Retorna "__WAKE__" si se detecto la palabra de despertar.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._stop.is_set():
+            # Si la sesion murio mientras esperabamos, salimos
+            if self._live_session is None or not self._live_session.is_connected():
+                logger.info("Sesion Live no disponible mientras esperabamos transcripcion")
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                text = self._live_transcripts.get(timeout=min(0.5, remaining))
+                return text
+            except queue.Empty:
+                continue
+        return None
+
+    def _handle_live_utterance(self, text: str):
+        """En modo live, enviamos el texto como contenido de usuario a la sesion."""
+        if self._live_session is None:
+            return
+        try:
+            # La sesion Live maneja el audio directamente; si queremos forzar
+            # un turno de texto, usamos send_client_content.
+            # Pero en flujo normal, el usuario habla al microfono y el VAD
+            # del servidor detecta el turno. Este metodo es para compatibilidad.
+            pass
+        except Exception as e:
+            logger.error("Error enviando a live: %s", e)
+
+    def _live_health_check(self) -> bool:
+        """Health-check periódico de la sesión Live.
+        
+        Returns True si la sesión está sana, False si hay problemas.
+        """
+        now = time.monotonic()
+        if now - self._live_health_check_ts < 10.0:  # check cada 10s
+            return True
+        self._live_health_check_ts = now
+        
+        session = self._live_session
+        if session is None:
+            logger.warning("Health-check: sesión Live es None")
+            return False
+        
+        if not session.is_connected():
+            logger.warning("Health-check: sesión Live no conectada")
+            return False
+        
+        return True
+
+
+def run_continuous(mode: str = "cascade"):
+    """Entry point: mode='cascade' | 'live'."""
+    agent = ContinuousAgent(mode=mode)
+    agent.run()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Modo continuo Mochi")
+    parser.add_argument("--mode", choices=["cascade", "live"], default="cascade",
+                        help="Modo: cascade (STT->LLM->TTS) o live (Gemini Live API)")
+    args = parser.parse_args()
+    run_continuous(args.mode)
