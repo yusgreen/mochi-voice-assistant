@@ -2584,15 +2584,16 @@ SCHEMA_CLOSE_APP = {
 }
 
 # --- Música (AIMP) --- wrappers delgados sobre music.py ---
-def music_search(query: str, limit: int = 5):
-    res = music.search(query, limit)
+def music_search(query: str, limit: int = 5, album: str = None):
+    res = music.search(query, limit, album)
     if not res:
         return _contract(False, data={"results": []}, error=f"No encontré '{query}'.")
-    # Compactar: solo nombre, ruta y formato
+    # Compactar: solo nombre, ruta, formato y álbum si está disponible
     compact = [{
         "name": it.get("title"),
         "path": it.get("path"),
         "format": it.get("ext", ""),
+        "album": it.get("album"),
     } for it in res]
     return _contract(True, data={"results": compact}, error=None)
 
@@ -2782,7 +2783,7 @@ TOOL_REGISTRY = {
     "close_tabs": {"fn": close_tabs, "sensitive": True, "schema": SCHEMA_CLOSE_TABS},
     "open_tab": {"fn": open_tab, "sensitive": False, "schema": SCHEMA_OPEN_TAB},
     "browser_action": {"fn": browser_action, "sensitive": True, "schema": SCHEMA_BROWSER_ACTION},
-    "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+    "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "album": {"type": "string", "description": "Filtro opcional por nombre de album (coincidencia parcial)"}}, "required": ["query"]}},
     "music_play": {"fn": music_play, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_path": {"type": "string"}}, "required": ["query_or_path"]}},
     "music_queue": {"fn": music_queue, "sensitive": False, "schema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "description": "Titulos en el orden en que deben sonar despues de la cancion actual"}}, "required": ["queries"]}},
     "music_queue_list": {"fn": music_queue_list, "sensitive": False, "schema": {"type": "object", "properties": {}}},

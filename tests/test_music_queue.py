@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 import music
 import tools
@@ -173,21 +173,69 @@ class MusicQueueTest(unittest.TestCase):
     # ------------------------------------------------------------------
     # Tests para music.play() - reproducción directa
     # ------------------------------------------------------------------
-    def test_play_detiene_pista_previa_antes_de_reproducir_nueva(self):
-        """play() llama a control('stop') antes de lanzar la nueva pista."""
+    # Tests para music.play() - reproducción directa con detección de pista actual
+    # ------------------------------------------------------------------
+    def test_play_pista_distinta_detiene_y_reproduce_nueva(self):
+        """Si la pista pedida es DISTINTA a la actual: stop + play nueva."""
         played = []
         stopped = []
         with patch.object(music, "control", side_effect=lambda a: stopped.append(a) or {"ok": True}), \
                 patch.object(music, "_play_file", side_effect=lambda p: played.append(p) or True), \
                 patch.object(music, "record_play", lambda p: None), \
                 patch.object(music, "_queue_enabled", return_value=False), \
-                patch.object(music, "_aimp_now_playing", return_value={"playing": True, "path": "algo.mp3", "position_ms": 10000}):
+                patch.object(music, "_aimp_now_playing", return_value={"playing": True, "path": "otra.mp3", "position_ms": 10000}):
             out = music.play("son of robot")
         self.assertTrue(out["ok"], out)
-        # Verificar que se llamó a control('stop') antes de _play_file
         self.assertIn("stop", stopped)
         self.assertEqual(len(played), 1)
         self.assertIn("Son of Robot", played[0])
+        self.assertEqual(out["data"]["title"], "Dance Gavin Dance - Son of Robot")
+
+    def test_play_ya_sonando_no_reinicia_devuelve_already_playing(self):
+        """Si la pista pedida YA está sonando: devuelve already_playing SIN stop/play."""
+        played = []
+        stopped = []
+        controlled = []
+        with patch.object(music, "control", side_effect=lambda a: controlled.append(a) or {"ok": True}), \
+                patch.object(music, "_play_file", side_effect=lambda p: played.append(p) or True), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_queue_enabled", return_value=False), \
+                patch.object(music, "_aimp_now_playing", return_value={
+                    "playing": True, "status": "reproduciendo",
+                    "path": str(self.root / "Dance Gavin Dance - Son of Robot.flac"),
+                    "title": "Dance Gavin Dance - Son of Robot",
+                    "artist": "Dance Gavin Dance",
+                    "position_ms": 50000
+                }):
+            out = music.play("son of robot")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["status"], "already_playing")
+        self.assertEqual(out["data"]["title"], "Dance Gavin Dance - Son of Robot")
+        # NO debe llamar a stop ni a _play_file
+        self.assertNotIn("stop", controlled)
+        self.assertEqual(len(played), 0)
+
+    def test_play_en_pausa_reanuda_devuelve_resumed(self):
+        """Si la pista pedida está en PAUSA: reanuda (control play) y devuelve resumed."""
+        controlled = []
+        with patch.object(music, "control", side_effect=lambda a: controlled.append(a) or {"ok": True}), \
+                patch.object(music, "_play_file", return_value=True), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_queue_enabled", return_value=False), \
+                patch.object(music, "_aimp_now_playing", return_value={
+                    "playing": True, "status": "pausado",
+                    "path": str(self.root / "Dance Gavin Dance - Son of Robot.flac"),
+                    "title": "Dance Gavin Dance - Son of Robot",
+                    "artist": "Dance Gavin Dance",
+                    "position_ms": 30000
+                }):
+            out = music.play("son of robot")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["status"], "resumed")
+        self.assertEqual(out["data"]["title"], "Dance Gavin Dance - Son of Robot")
+        # Debe llamar a control('play') para reanudar, NO a stop
+        self.assertIn("play", controlled)
+        self.assertNotIn("stop", controlled)
 
     def test_play_no_afecta_cola_encolada(self):
         """play() directo no vacía ni altera PLAY_QUEUE."""
@@ -199,7 +247,8 @@ class MusicQueueTest(unittest.TestCase):
         with patch.object(music, "control", return_value={"ok": True}), \
                 patch.object(music, "_play_file", return_value=True), \
                 patch.object(music, "record_play", lambda p: None), \
-                patch.object(music, "_queue_enabled", return_value=False):
+                patch.object(music, "_queue_enabled", return_value=False), \
+                patch.object(music, "_aimp_now_playing", return_value={"playing": False, "path": None}):
             out = music.play("son of robot")
         self.assertTrue(out["ok"])
         # Cola debe seguir intacta
@@ -1050,6 +1099,123 @@ class MusicSearchPhoneticTest(unittest.TestCase):
         """Artista exacto + titulo inexistente no debe caer en Missed Injections."""
         res = music.search("Hail The Sun - Devour", limit=5)
         self.assertEqual(res, [])
+
+
+class AlbumSearchTest(unittest.TestCase):
+    """Tests para búsqueda/filtrado por álbum."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # Crear estructura con álbumes simulados (usando nombres de archivo con tags simulados)
+        for name in (
+            "Hail The Sun - The Fun in Dysfunction.flac",
+            "Hail The Sun - Missed Injections.flac",
+            "Hail The Sun - Falling On Deaf Ears.flac",
+            "Dance Gavin Dance - Son of Robot.flac",
+            "Dance Gavin Dance - Death of a Strawberry.mp3",
+            "Polyphia - Playing God.flac",
+        ):
+            (self.root / name).write_bytes(b"\x00" * 16)
+        self._old_dir = os.environ.get("MUSIC_DIR")
+        self._old_queue = os.environ.get("MUSIC_QUEUE")
+        os.environ["MUSIC_DIR"] = str(self.root)
+        os.environ["MUSIC_QUEUE"] = "0"
+        self._index_patch = patch.object(
+            music, "_index_path", return_value=self.root / "index.json"
+        )
+        self._index_patch.start()
+        music.build_index(force=True)
+
+    def tearDown(self):
+        self._index_patch.stop()
+        for key, old in (("MUSIC_DIR", self._old_dir), ("MUSIC_QUEUE", self._old_queue)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        self.tmp.cleanup()
+
+    def _mock_album_tags(self, album_map: dict):
+        """Helper: parchea mutagen para que devuelva albumes según el mapa {track_title: album_name}."""
+        # Crear un módulo mock para mutagen
+        mock_mutagen = MagicMock()
+        
+        def mocked_file(path):
+            # Determinar qué track es basado en el nombre del archivo
+            filename = Path(path).stem
+            # Buscar en el mapa por coincidencia parcial en el título
+            album_name = None
+            for track_title, alb in album_map.items():
+                if track_title in filename or filename in track_title:
+                    album_name = alb
+                    break
+            
+            mock_audio = MagicMock()
+            if album_name:
+                mock_audio.get = lambda key, default=None: (
+                    [album_name] if key in ("album", "TALB", "©alb") else default
+                )
+            else:
+                mock_audio.get = lambda key, default=None: default
+            return mock_audio
+        
+        mock_mutagen.File = mocked_file
+        
+        # Parchear sys.modules para que al hacer 'import mutagen' en music.py use nuestro mock
+        return patch.dict('sys.modules', {'mutagen': mock_mutagen})
+
+    def test_search_sin_album_filtro_funciona(self):
+        """Búsqueda normal sin filtro de álbum sigue funcionando."""
+        res = music.search("The Fun in Dysfunction", limit=5)
+        self.assertTrue(res)
+        self.assertEqual(res[0]["title"], "Hail The Sun - The Fun in Dysfunction")
+
+    def test_search_con_album_filtro_coincide(self):
+        """Filtrar por álbum existente devuelve solo pistas de ese álbum."""
+        album_map = {
+            "The Fun in Dysfunction": "Culture Scars",
+            "Missed Injections": "Culture Scars",
+            "Falling On Deaf Ears": "Wake",
+        }
+        with self._mock_album_tags(album_map):
+            music.build_index(force=True)
+            res = music.search("Hail The Sun", limit=10, album="Culture Scars")
+            self.assertTrue(res)
+            # Solo debe devolver las 2 pistas de "Culture Scars"
+            self.assertEqual(len(res), 2)
+            titles = [r["title"] for r in res]
+            self.assertIn("Hail The Sun - The Fun in Dysfunction", titles)
+            self.assertIn("Hail The Sun - Missed Injections", titles)
+            self.assertNotIn("Hail The Sun - Falling On Deaf Ears", titles)
+
+    def test_search_con_album_filtro_no_coincide_vacio(self):
+        """Filtrar por álbum inexistente devuelve lista vacía."""
+        album_map = {
+            "The Fun in Dysfunction": "Culture Scars",
+        }
+        with self._mock_album_tags(album_map):
+            music.build_index(force=True)
+            res = music.search("Hail The Sun", limit=10, album="Album Inexistente")
+            self.assertEqual(res, [])
+
+    def test_search_album_parcial_coincide(self):
+        """Coincidencia parcial de álbum (tokens) funciona."""
+        album_map = {
+            "The Fun in Dysfunction": "Culture Scars",
+            "Missed Injections": "Culture Scars Vol. 2",
+        }
+        with self._mock_album_tags(album_map):
+            music.build_index(force=True)
+            res = music.search("Hail The Sun", limit=10, album="Culture Scars")
+            self.assertEqual(len(res), 2)
+
+    def test_tool_music_search_incluye_album_en_resultados(self):
+        """La tool music_search devuelve campo album en resultados compactos."""
+        out = tools.music_search(query="Hail The Sun", limit=5)
+        self.assertTrue(out["ok"])
+        for r in out["data"]["results"]:
+            self.assertIn("album", r)  # Campo presente (puede ser None)
 
 
 if __name__ == "__main__":

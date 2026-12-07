@@ -416,12 +416,63 @@ def build_index(force: bool = False) -> list:
         for f in files:
             p = Path(root) / f
             if p.suffix.lower() in AUDIO_EXTS:
-                title = p.stem
+                # Intentar leer metadatos con mutagen
+                file_title = p.stem
+                title = file_title
+                artist = None
+                album = None
+                try:
+                    import mutagen
+                    audio = mutagen.File(str(p))
+                    if audio is not None:
+                        # Título desde tags
+                        for key in ("title", "TIT2", "©nam"):
+                            val = audio.get(key)
+                            if val:
+                                title = str(val[0]) if isinstance(val, list) else str(val)
+                                break
+                        # Artista desde tags
+                        for key in ("artist", "TPE1", "©ART", "albumartist", "TPE2"):
+                            val = audio.get(key)
+                            if val:
+                                artist = str(val[0]) if isinstance(val, list) else str(val)
+                                break
+                        # Álbum desde tags
+                        for key in ("album", "TALB", "©alb"):
+                            val = audio.get(key)
+                            if val:
+                                album = str(val[0]) if isinstance(val, list) else str(val)
+                                break
+                except Exception:
+                    pass  # Fallback al nombre de archivo
+
+                # Si no hay artista en tags, intentar extraer del nombre "Artist - Title"
+                if not artist and " - " in file_title:
+                    artist, maybe_title = file_title.split(" - ", 1)
+                    artist = artist.strip()
+                    if maybe_title.strip():
+                        title = maybe_title.strip()
+
+                # Construir title_display para compatibilidad: "Artist - Title" si hay artista
+                if artist:
+                    title_display = f"{artist} - {title}"
+                else:
+                    title_display = title
+
                 items.append({
                     "path": str(p),
-                    "title": title,
-                    "title_norm": _normalize_text(title),
-                    "title_tokens": _tokenize(title),
+                    "title": title_display,  # Para compatibilidad: "Artist - Title"
+                    "title_clean": title,     # Solo título limpio
+                    "artist": artist,
+                    "album": album,
+                    "title_norm": _normalize_text(title_display),
+                    "title_tokens": _tokenize(title_display),
+                    "title_clean_norm": _normalize_text(title),
+                    "title_clean_tokens": _tokenize(title),
+                    "artist_norm": _normalize_text(artist) if artist else "",
+                    "artist_tokens": _tokenize(artist) if artist else [],
+                    "album_norm": _normalize_text(album) if album else "",
+                    "album_tokens": _tokenize(album) if album else [],
                     "folder": str(Path(root).relative_to(mdir)) if root != str(mdir) else "",
                     "ext": p.suffix.lower().lstrip("."),
                 })
@@ -533,13 +584,18 @@ def _compact_ratio(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def search(query: str, limit: int = 5) -> list:
-    """Busqueda con confianza minima por titulo/artista.
+def search(query: str, limit: int = 5, album: str = None) -> list:
+    """Busqueda con confianza minima por titulo/artista/album.
 
     Tolera errores foneticos (dysfunction/disfunction), palabras pegadas
     (Carbarker/Carl Barker), articulos omitidos y orden libre. La coincidencia
     del artista por si sola NO basta: hace falta cubrir parte del titulo, salvo
     que la consulta sea solo el artista.
+
+    Args:
+        query: Texto de busqueda (ej. "Hail The Sun - Culture Scars" o "Culture Scars").
+        limit: Maximo numero de resultados (default 5).
+        album: Filtro opcional por nombre de album (coincidencia parcial tolerante).
     """
     if not query:
         return []
@@ -554,16 +610,29 @@ def search(query: str, limit: int = 5) -> list:
     if not q_song_core and not q_full_compact:
         return []
 
+    # Album filter opcional
+    q_album_core = _core_tokens(_tokenize(album)) if album else []
+
     items = _load_index()
     if not items:
         items = build_index(force=True)
     scored = []
     for it in items:
-        full_title = it.get("title", "")
-        item_artist, item_song = _split_search_parts(full_title)
-        item_artist_core = _core_tokens(_tokenize(item_artist))
+        # Usar metadatos del índice si están disponibles, si no fallback a split del título
+        item_artist = it.get("artist")
+        item_title = it.get("title", "")
+        item_title_clean = it.get("title_clean", item_title)
+        if item_artist is None:
+            item_artist, item_song = _split_search_parts(item_title)
+        else:
+            item_song = item_title_clean
+        item_artist_core = _core_tokens(_tokenize(item_artist)) if item_artist else []
         item_song_core = _core_tokens(_tokenize(item_song))
-        item_full_compact = _normalize_text(full_title).replace(" ", "")
+        item_album = it.get("album")
+        item_album_core = _core_tokens(_tokenize(item_album)) if item_album else []
+
+        # Compact strings for fuzzy matching
+        item_full_compact = _normalize_text(f"{item_artist} {item_song}").replace(" ", "") if item_artist else _normalize_text(item_song).replace(" ", "")
         item_song_compact = _normalize_text(item_song).replace(" ", "")
         full_ratio = _compact_ratio(q_full_compact, item_full_compact)
         song_ratio = _compact_ratio(q_full_compact, item_song_compact)
@@ -605,6 +674,14 @@ def search(query: str, limit: int = 5) -> list:
                 confidence = 0.40
             else:
                 continue
+
+        # Album scoring / filtering
+        if q_album_core:
+            album_cov = _token_coverage(q_album_core, item_album_core)
+            if album_cov == 0:
+                continue  # No match en album -> descartar
+            # Boost confianza si coincide album
+            confidence = 0.5 * confidence + 0.5 * album_cov
 
         if q_full_compact and q_full_compact in {item_full_compact, item_song_compact}:
             confidence = 1.0
@@ -1333,33 +1410,79 @@ def play(query_or_path: str) -> dict:
     """Reproduce una pista directamente, deteniendo la actual si existe.
 
     No altera la cola PLAY_QUEUE: es para reproducción directa bajo demanda.
+
+    Si la pista solicitada ya está cargada en AIMP:
+    - Si está sonando: devuelve status "already_playing" sin reiniciar.
+    - Si está en pausa: reanuda y devuelve status "resumed".
+    Solo reinicia si es una pista distinta o si falla la detección remota.
     """
-    # 1. Detener pista actual si hay una (sonando o en pausa) usando la API remota.
-    # Esto evita que AIMP añada la nueva pista a la playlist en lugar de reemplazarla.
-    try:
-        control("stop")
-    except Exception:
-        pass  # Si falla el stop, seguimos intentando reproducir la nueva.
+    # 1. Resolver la ruta destino (path a reproducir)
+    target_path = None
+    target_title = None
 
     p = Path(query_or_path)
     if p.exists() and p.is_file():
-        ok = _play_file(str(p))
-        if ok:
-            record_play(str(p))
-            if _queue_enabled():
-                _start_queue_watcher()
-        return {"ok": ok, "data": {"path": str(p)}, "error": None if ok else "No se pudo abrir AIMP"}
+        target_path = str(p)
+        target_title = p.stem
+    else:
+        res = search(query_or_path, limit=1)
+        if not res:
+            return {"ok": False, "data": None, "error": f"No encontré '{query_or_path}' en la biblioteca."}
+        chosen = res[0]
+        target_path = chosen["path"]
+        target_title = chosen.get("title", target_path)
 
-    res = search(query_or_path, limit=1)
-    if not res:
-        return {"ok": False, "data": None, "error": f"No encontré '{query_or_path}' en la biblioteca."}
-    chosen = res[0]
-    ok = _play_file(chosen["path"])
+    # 2. Consultar estado actual de AIMP
+    try:
+        current = _aimp_now_playing()
+    except Exception:
+        current = {"playing": False, "status": "detenido", "path": None, "title": None}
+
+    # 3. Si ya es la misma pista cargada
+    if current.get("path") and _same_path(current["path"], target_path):
+        status = current.get("status", "detenido")
+        if status == "reproduciendo":
+            # Ya está sonando → no reiniciar
+            return {
+                "ok": True,
+                "data": {
+                    "status": "already_playing",
+                    "title": current.get("title") or target_title,
+                    "path": target_path,
+                    "artist": current.get("artist"),
+                },
+                "error": None,
+            }
+        elif status == "pausado":
+            # En pausa → reanudar
+            try:
+                control("play")
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "data": {
+                    "status": "resumed",
+                    "title": current.get("title") or target_title,
+                    "path": target_path,
+                    "artist": current.get("artist"),
+                },
+                "error": None,
+            }
+        # Otros estados (detenido, etc.) → caer al flujo normal
+
+    # 4. Pista distinta (o no se pudo detectar) → flujo normal: stop + play nueva
+    try:
+        control("stop")
+    except Exception:
+        pass
+
+    ok = _play_file(target_path)
     if ok:
-        record_play(chosen["path"])
+        record_play(target_path)
         if _queue_enabled():
             _start_queue_watcher()
-    return {"ok": ok, "data": {"path": chosen["path"], "title": chosen["title"]}, "error": None if ok else "No se pudo abrir AIMP"}
+    return {"ok": ok, "data": {"path": target_path, "title": target_title}, "error": None if ok else "No se pudo abrir AIMP"}
 
 
 def control(action: str) -> dict:
