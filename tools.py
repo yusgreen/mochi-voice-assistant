@@ -2662,13 +2662,24 @@ def music_current():
 
 
 def music_skip():
-    """Salta la canción actual. Si hay cola, reproduce la siguiente encolada.
+    """Salta la canción ACTUAL y reproduce la SIGUIENTE encolada (orden FIFO).
 
-    Delega en la API pública `music.skip()`, que registra el skip, desactiva
-    repeat y fuerza el avance de PLAY_QUEUE (sin depender del 'next' de AIMP,
-    que con repeat ON podía repetir la pista anterior).
+    NO reproduce la "primera de la cola" si ya hay una canción sonando; solo avanza
+    a la siguiente pista encolada. Para forzar una pista concreta de la cola,
+    usa music_queue_play(index).
     """
     return music.skip()
+
+
+def music_queue_play(index: int = 1):
+    """Reproduce la pista en la posicion `index` (1-based) de la cola PLAY_QUEUE.
+
+    - index=1: reproduce la primera pista encolada (la siguiente que sonaria).
+    - index=N: reproduce la N-esima pista encolada.
+    - Las pistas ANTERIORES a index se DESCARTAN de la cola.
+    - Verifica contra AIMP (timeout 3s); si no confirma, la cola queda INTACTA.
+    """
+    return music.queue_play(index)
 
 
 def music_reset_prefs():
@@ -2778,6 +2789,7 @@ TOOL_REGISTRY = {
     "music_queue_clear": {"fn": music_queue_clear, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_now_playing": {"fn": music_now_playing, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_queue_remove": {"fn": music_queue_remove, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_index": {"type": "string", "description": "Titulo o parte del titulo, posicion 1-based como texto, o 'ultima' para la ultima anadida"}, "index": {"type": "integer", "description": "Posicion 1-based en la cola (1 = la siguiente)"}, "query": {"type": "string", "description": "Titulo o palabras de la cancion a quitar"}}}},
+    "music_queue_play": {"fn": music_queue_play, "sensitive": False, "schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "default": 1, "description": "Posicion 1-based en la cola (1 = primera encolada). Las pistas anteriores se descartan."}}, "required": []}},
     "music_control": {"fn": music_control, "sensitive": False, "schema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}},
     "music_rebuild_index": {"fn": music_rebuild_index, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_recommend": {"fn": music_recommend, "sensitive": False, "schema": {"type": "object", "properties": {"mood": {"type": "string"}}}},
@@ -2787,7 +2799,15 @@ TOOL_REGISTRY = {
     "music_stats": {"fn": music_stats, "sensitive": False, "schema": {"type": "object", "properties": {"period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "today"}}}},
     "music_play_favorite": {"fn": music_play_favorite, "sensitive": False, "schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}},
     "music_current": {"fn": music_current, "sensitive": False, "schema": {"type": "object", "properties": {}}},
-    "music_skip": {"fn": music_skip, "sensitive": False, "schema": {"type": "object", "properties": {}}},
+    "music_skip": {
+        "fn": music_skip,
+        "sensitive": False,
+        "schema": {
+            "type": "object",
+            "properties": {},
+            "description": "Salta la cancion ACTUAL y reproduce la SIGUIENTE encolada (FIFO). NO reproduce la 'primera de la cola' si hay cancion sonando; solo avanza a la siguiente. Para forzar una pista concreta usa music_queue_play(index)."
+        }
+    },
     "music_reset_prefs": {"fn": music_reset_prefs, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_seek": {"fn": music_seek, "sensitive": False, "schema": {"type": "object", "properties": {"seconds": {"type": "integer"}}, "required": ["seconds"]}},
     "music_volume": {"fn": music_volume, "sensitive": False, "schema": {"type": "object", "properties": {"delta": {"type": "integer"}}, "required": ["delta"]}},

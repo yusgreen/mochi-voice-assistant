@@ -686,6 +686,14 @@ class SkipWithQueueTest(unittest.TestCase):
                 "retries": 0,
             })
 
+    def _fill_queue(self):
+        """Llena la cola con 2 pistas para tests de queue_play."""
+        with music._QUEUE_LOCK:
+            music.PLAY_QUEUE.extend([
+                {"path": str(self.root / "Hail The Sun - Falling On Deaf Ears.flac"), "title": "Hail The Sun - Falling On Deaf Ears", "ext": "flac"},
+                {"path": str(self.root / "Hail The Sun - The Fun in Dysfunction.flac"), "title": "Hail The Sun - The Fun in Dysfunction", "ext": "flac"},
+            ])
+
     def test_skip_con_cola_reproduce_siguiente_y_consume(self):
         """Con cola, music.skip reproduce la siguiente pista y la consume."""
         current = self._current()
@@ -851,6 +859,104 @@ class SkipWithQueueTest(unittest.TestCase):
         """music_skip sigue registrada en TOOL_REGISTRY."""
         self.assertIn("music_skip", tools.TOOL_REGISTRY)
         self.assertTrue(callable(tools.TOOL_REGISTRY["music_skip"]["fn"]))
+
+    # ------------------------------------------------------------------
+    # Tests para music_queue_play
+    # ------------------------------------------------------------------
+    def test_queue_play_index_1_reproduce_primera_encolada(self):
+        """queue_play(1) reproduce la primera pista encolada y descarta 0 anteriores."""
+        self._fill_queue()  # Queue: [Falling On Deaf Ears, The Fun in Dysfunction]
+        played = []
+        with patch.object(music, "_track_finished", return_value=True), \
+                patch.object(music, "_play_file", side_effect=lambda p: played.append(p) or True), \
+                patch.object(music, "_verify_track_started", return_value=(True, {"path": self.root / "Hail The Sun - Falling On Deaf Ears.flac", "title": "Hail The Sun - Falling On Deaf Ears"})), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_remote_available", return_value=True):
+            out = music.queue_play(1)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["played"], "Hail The Sun - Falling On Deaf Ears")
+        self.assertEqual(out["data"]["index"], 1)
+        self.assertEqual(out["data"]["discarded_count"], 0)
+        self.assertTrue(out["data"]["verified"])
+        # Cola debe quedar con lo que quedaba despues del indice 1
+        remaining = [e["title"] for e in out["data"]["queue"]]
+        self.assertEqual(remaining, ["Hail The Sun - The Fun in Dysfunction"])
+
+    def test_queue_play_index_2_reproduce_segunda_y_descarta_primera(self):
+        """queue_play(2) reproduce la segunda pista y descarta la primera."""
+        self._fill_queue()  # Queue: [Falling On Deaf Ears, The Fun in Dysfunction]
+        played = []
+        with patch.object(music, "_track_finished", return_value=True), \
+                patch.object(music, "_play_file", side_effect=lambda p: played.append(p) or True), \
+                patch.object(music, "_verify_track_started", return_value=(True, {"path": self.root / "Hail The Sun - The Fun in Dysfunction.flac", "title": "Hail The Sun - The Fun in Dysfunction"})), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_remote_available", return_value=True):
+            out = music.queue_play(2)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["played"], "Hail The Sun - The Fun in Dysfunction")
+        self.assertEqual(out["data"]["index"], 2)
+        self.assertEqual(out["data"]["discarded_count"], 1)
+        # Cola debe quedar vacia (no habia mas despues del indice 2)
+        self.assertEqual(out["data"]["count"], 0)
+
+    def test_queue_play_indice_fuera_de_rango_devuelve_error(self):
+        """Indice > len(queue) devuelve ok=False con error claro."""
+        self._fill_queue()  # Queue: 2 elementos
+        out = music.queue_play(3)
+        self.assertFalse(out["ok"])
+        self.assertIn("fuera de rango", out["error"])
+        self.assertEqual(out["data"]["count"], 2)
+
+    def test_queue_play_cola_vacia_devuelve_error(self):
+        """Cola vacia devuelve ok=False con error claro."""
+        with music._QUEUE_LOCK:
+            music.PLAY_QUEUE.clear()
+        out = music.queue_play(1)
+        self.assertFalse(out["ok"])
+        self.assertIn("vacia", out["error"].lower())
+        self.assertEqual(out["data"]["count"], 0)
+
+    def test_queue_play_indice_invalido_cero_o_negativo(self):
+        """Indice <= 0 devuelve ok=False con error claro."""
+        self._fill_queue()
+        out = music.queue_play(0)
+        self.assertFalse(out["ok"])
+        self.assertIn("invalido", out["error"].lower())
+        out2 = music.queue_play(-1)
+        self.assertFalse(out2["ok"])
+        self.assertIn("invalido", out2["error"].lower())
+
+    def test_queue_play_fallo_verificacion_aimp_no_consume_cola(self):
+        """Si AIMP no confirma el cambio, la cola queda INTACTA (ok=False)."""
+        self._fill_queue()  # Queue: [Falling On Deaf Ears, The Fun in Dysfunction]
+        with patch.object(music, "_track_finished", return_value=True), \
+                patch.object(music, "_play_file", return_value=True), \
+                patch.object(music, "_verify_track_started", return_value=(False, {"path": "otra_cosa.mp3", "title": "Otra Cosa"})), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_remote_available", return_value=True):
+            out = music.queue_play(1)
+        self.assertFalse(out["ok"])
+        self.assertIn("no cambio", out["error"])
+        # Cola debe seguir intacta (2 elementos)
+        self.assertEqual(out["data"]["count"], 2)
+        self.assertEqual(len(out["data"]["queue"]), 2)
+
+    def test_queue_play_tool_registrada_en_registry(self):
+        """music_queue_play registrada en TOOL_REGISTRY con schema correcto."""
+        self.assertIn("music_queue_play", tools.TOOL_REGISTRY)
+        spec = tools.TOOL_REGISTRY["music_queue_play"]
+        self.assertTrue(callable(spec["fn"]))
+        self.assertIn("index", spec["schema"]["properties"])
+        self.assertEqual(spec["schema"]["properties"]["index"]["minimum"], 1)
+        self.assertEqual(spec["schema"]["properties"]["index"]["default"], 1)
+
+    def test_tool_music_queue_play_delega_en_music_queue_play(self):
+        """La tool music_queue_play delega en music.queue_play()."""
+        sentinel = {"ok": True, "data": {"action": "queue_play", "played": "Test", "index": 1, "discarded_count": 0, "verified": True, "queue": [], "count": 0}, "error": None}
+        with patch.object(music, "queue_play", return_value=sentinel) as m:
+            out = tools.music_queue_play(index=1)
+        m.assert_called_once_with(1)
+        self.assertEqual(out, sentinel)
 
 
 class MusicSearchPhoneticTest(unittest.TestCase):

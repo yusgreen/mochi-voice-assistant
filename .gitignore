@@ -22,3 +22,5 @@ data/playlists/
 
 # Base de datos runtime local
 mochi.db
+mochi.db-shm
+mochi.db-wal

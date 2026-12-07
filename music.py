@@ -1551,6 +1551,145 @@ def skip() -> dict:
     return res
 
 
+def queue_play(index: int = 1) -> dict:
+    """Reproduce la pista en la posicion `index` (1-based) de la cola PLAY_QUEUE.
+
+    Comportamiento:
+    - index=1: reproduce la primera pista encolada (la siguiente que sonaria tras la actual).
+    - index=N: reproduce la N-esima pista encolada.
+    - Las pistas ANTERIORES a `index` en la cola se DESCARTAN (se eliminan de PLAY_QUEUE).
+    - La pista elegida se reproduce via _play_file() y se verifica contra AIMP
+      (misma logica que skip(): _verify_track_started con timeout).
+    - Si AIMP confirma el cambio: la pista elegida se registra como reproducida,
+      las anteriores ya fueron descartadas, y la cola queda con las pistas POSTERIORES
+      a `index`.
+    - Si AIMP NO confirma: devuelve ok=False con error claro; la cola queda INTACTA
+      (ni la elegida ni las anteriores se consumen).
+
+    Args:
+        index: Posicion 1-based en la cola (default=1).
+
+    Returns:
+        dict con ok, data (action, played, path, verified, discarded_count, queue),
+        y error si falla.
+    """
+    if index < 1:
+        return {
+            "ok": False,
+            "data": {"queue": _queue_public(), "count": len(_queue_public())},
+            "error": f"Indice invalido: {index} (debe ser >= 1).",
+        }
+
+    # Peek bajo lock: validar indice, obtener la pista elegida y las anteriores a descartar
+    with _QUEUE_LOCK:
+        if not PLAY_QUEUE:
+            return {
+                "ok": False,
+                "data": {"queue": [], "count": 0},
+                "error": "La cola esta vacia.",
+            }
+        if index > len(PLAY_QUEUE):
+            return {
+                "ok": False,
+                "data": {"queue": _queue_public(), "count": len(PLAY_QUEUE)},
+                "error": f"Indice {index} fuera de rango (cola de {len(PLAY_QUEUE)}).",
+            }
+        # Pista elegida (peek, no consumir todavia)
+        chosen = PLAY_QUEUE[index - 1]
+        expected_path = chosen["path"]
+        title = chosen.get("title") or Path(expected_path).stem
+        # Pistas anteriores a descartar (se eliminan de la cola si AIMP confirma)
+        discarded_count = index - 1
+
+        # Desactivar repeat antes de reproducir
+        _disable_repeat()
+
+        ok = _play_file(expected_path)
+        if not ok:
+            return {
+                "ok": False,
+                "data": {"action": "queue_play", "queue": _queue_public(), "count": len(PLAY_QUEUE)},
+                "error": "AIMP no disponible o no se pudo lanzar la pista.",
+            }
+
+        # Verificar que AIMP realmente cambio a la pista elegida
+        remote_on = False
+        try:
+            remote_on = _remote_available()
+        except Exception:
+            remote_on = False
+
+        if remote_on:
+            verified, state = _verify_track_started(expected_path)
+            if not verified:
+                actual = (state or {}).get("title") or (state or {}).get("path")
+                msg = f"AIMP no cambio a '{title}' (indice {index})"
+                if actual:
+                    msg += f"; sigue sonando: {actual}"
+                return {
+                    "ok": False,
+                    "data": {
+                        "action": "queue_play",
+                        "expected": title,
+                        "expected_path": expected_path,
+                        "index": index,
+                        "discarded_count": discarded_count,
+                        "actual": actual,
+                        "queue": _queue_public(),
+                        "count": len(PLAY_QUEUE),
+                    },
+                    "error": msg,
+                }
+        else:
+            verified = False
+            state = {}
+
+        # AIMP confirmo (o no hay remote): CONSUMIR la cola
+        # Eliminar las pistas anteriores a index + la pista elegida
+        # Reconstruir la cola manteniendo solo las pistas POSTERIORES a index
+        with _QUEUE_LOCK:
+            # Validar que la cola no cambio mientras esperabamos
+            if len(PLAY_QUEUE) < index or not _same_path(PLAY_QUEUE[index - 1]["path"], expected_path):
+                return {
+                    "ok": False,
+                    "data": {"action": "queue_play", "queue": _queue_public(), "count": len(PLAY_QUEUE)},
+                    "error": "La cola cambio antes de confirmar la reproduccion.",
+                }
+            # Eliminar indices 0..index-1 (las anteriores + la elegida)
+            for _ in range(index):
+                if PLAY_QUEUE:
+                    PLAY_QUEUE.pop(0)
+            # Limpiar contadores de la pista elegida
+            _TRACK_FINISH_COUNTER.pop(expected_path, None)
+
+    # Fuera del lock: registrar reproduccion y limpiar estado de la pista anterior
+    current = _CURRENT_SONG.get("path")
+    if current:
+        _TRACK_LAST_POS.pop(current, None)
+        _TRACK_FINISH_COUNTER.pop(current, None)
+        _record_track_completion(current, completed=False)
+
+    _QUEUE_LAST_START["ts"] = time.monotonic()
+    record_play(expected_path)
+
+    actual_title = (state or {}).get("title") or title
+    actual_path = (state or {}).get("path") or expected_path
+    return {
+        "ok": True,
+        "data": {
+            "action": "queue_play",
+            "played": actual_title,
+            "path": actual_path,
+            "index": index,
+            "discarded_count": discarded_count,
+            "verified": bool(verified),
+            "queue": _queue_public(),
+            "count": len(_queue_public()),
+        },
+        "error": None,
+    }
+
+
 def _ensure_playlist_dir():
     PLAYLIST_DIR.mkdir(parents=True, exist_ok=True)
 
