@@ -1330,6 +1330,17 @@ def queue_remove(query_or_index=None) -> dict:
 
 
 def play(query_or_path: str) -> dict:
+    """Reproduce una pista directamente, deteniendo la actual si existe.
+
+    No altera la cola PLAY_QUEUE: es para reproducción directa bajo demanda.
+    """
+    # 1. Detener pista actual si hay una (sonando o en pausa) usando la API remota.
+    # Esto evita que AIMP añada la nueva pista a la playlist en lugar de reemplazarla.
+    try:
+        control("stop")
+    except Exception:
+        pass  # Si falla el stop, seguimos intentando reproducir la nueva.
+
     p = Path(query_or_path)
     if p.exists() and p.is_file():
         ok = _play_file(str(p))
@@ -1338,6 +1349,7 @@ def play(query_or_path: str) -> dict:
             if _queue_enabled():
                 _start_queue_watcher()
         return {"ok": ok, "data": {"path": str(p)}, "error": None if ok else "No se pudo abrir AIMP"}
+
     res = search(query_or_path, limit=1)
     if not res:
         return {"ok": False, "data": None, "error": f"No encontré '{query_or_path}' en la biblioteca."}

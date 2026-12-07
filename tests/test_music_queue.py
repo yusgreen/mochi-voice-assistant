@@ -170,6 +170,41 @@ class MusicQueueTest(unittest.TestCase):
         self.assertTrue(tools.music_queue_clear()["ok"])
         self.assertEqual(tools.music_queue_list()["data"]["count"], 0)
 
+    # ------------------------------------------------------------------
+    # Tests para music.play() - reproducción directa
+    # ------------------------------------------------------------------
+    def test_play_detiene_pista_previa_antes_de_reproducir_nueva(self):
+        """play() llama a control('stop') antes de lanzar la nueva pista."""
+        played = []
+        stopped = []
+        with patch.object(music, "control", side_effect=lambda a: stopped.append(a) or {"ok": True}), \
+                patch.object(music, "_play_file", side_effect=lambda p: played.append(p) or True), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_queue_enabled", return_value=False), \
+                patch.object(music, "_aimp_now_playing", return_value={"playing": True, "path": "algo.mp3", "position_ms": 10000}):
+            out = music.play("son of robot")
+        self.assertTrue(out["ok"], out)
+        # Verificar que se llamó a control('stop') antes de _play_file
+        self.assertIn("stop", stopped)
+        self.assertEqual(len(played), 1)
+        self.assertIn("Son of Robot", played[0])
+
+    def test_play_no_afecta_cola_encolada(self):
+        """play() directo no vacía ni altera PLAY_QUEUE."""
+        with music._QUEUE_LOCK:
+            music.PLAY_QUEUE.extend([
+                {"path": "a.mp3", "title": "Track A", "ext": "mp3"},
+                {"path": "b.mp3", "title": "Track B", "ext": "mp3"},
+            ])
+        with patch.object(music, "control", return_value={"ok": True}), \
+                patch.object(music, "_play_file", return_value=True), \
+                patch.object(music, "record_play", lambda p: None), \
+                patch.object(music, "_queue_enabled", return_value=False):
+            out = music.play("son of robot")
+        self.assertTrue(out["ok"])
+        # Cola debe seguir intacta
+        self.assertEqual(music.get_queue()["data"]["count"], 2)
+
     def test_remove_por_index_1_es_la_primera(self):
         """Indice 1 (1-based) elimina la primera cancion de la cola, no la ultima."""
         self._fill_queue()  # Queue: [Playing God, Death of a Strawberry]
