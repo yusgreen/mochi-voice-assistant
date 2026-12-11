@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 import unicodedata
+from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import config
@@ -30,6 +32,22 @@ _MUSIC_STATE_LOCK = threading.RLock()
 # Constantes para retry en cola
 MAX_QUEUE_RETRIES = 3
 BASE_RETRY_DELAY_S = 0.5  # backoff exponencial: 0.5s, 1s, 2s
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    """Convierte valores de tool calls (bool, 'true'/'false', 1/0, etc.) a bool."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y", "si", "sí", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off", ""}:
+        return False
+    return default
 
 
 def _normalize_text(text: str) -> str:
@@ -96,6 +114,13 @@ def record_play(path: str) -> None:
         _QUEUE_CURRENT_START["path"] = path
         _QUEUE_CURRENT_START["ts"] = time.monotonic()
         _QUEUE_LAST_START["ts"] = time.monotonic()
+    # Algo empezo a sonar: la cola vuelve a estar activa (p.ej. tras un stop).
+    _QUEUE_PAUSED["flag"] = False
+    # Log real de escuchas (con dedupe de pausas/reanudaciones).
+    try:
+        _log_play(path)
+    except Exception as e:
+        logger.debug("_log_play fallo: %s", e)
     
     _save_prefs(data)
 
@@ -182,6 +207,150 @@ def dislike(path: str = None) -> dict:
     return {"ok": True, "data": {"path": path, "disliked": True}, "error": None}
 
 
+# --- Log real de escuchas (data/music_play_log.jsonl) --------------------
+_PLAY_LOG_PATH = config.DATA_DIR / "music_play_log.jsonl"
+_PLAY_LOG_LOCK = threading.Lock()
+_PLAY_LOG_LAST = {"path": None, "ts": 0.0}
+PLAY_LOG_DEDUPE_S = 120  # pausas/reanudaciones sobre la misma pista no cuentan
+_PERIOD_DAYS = {"day": 1, "week": 7, "month": 30}
+_PERIOD_ALIASES = {
+    "today": "day", "hoy": "day", "dia": "day", "día": "day", "1d": "day",
+    "semana": "week", "7d": "week", "last_week": "week",
+    "mes": "month", "30d": "month", "last_month": "month",
+    "all": "all", "todo": "all", "todo_el_tiempo": "all", "siempre": "all",
+}
+
+
+def _play_log_path() -> Path:
+    return _PLAY_LOG_PATH
+
+
+def _play_log_enabled() -> bool:
+    """Log activo por defecto; MUSIC_PLAY_LOG=0 lo desactiva (tests/CI)."""
+    raw = os.environ.get("MUSIC_PLAY_LOG")
+    if raw is None:
+        raw = config.get_env("MUSIC_PLAY_LOG")
+    value = str(raw if raw is not None else "1").strip().lower()
+    return value not in ("0", "off", "false", "no", "disabled")
+
+
+def _normalize_period(period) -> str:
+    """Normaliza el período a day|week|month|all."""
+    raw = (period or "week").strip().lower()
+    value = _PERIOD_ALIASES.get(raw, raw)
+    return value if value in ("day", "week", "month", "all") else "week"
+
+
+def _period_cutoff(period: str):
+    """Inicio de la ventana móvil (24h / 7d / 30d) como datetime con tz; None = todo."""
+    days = _PERIOD_DAYS.get(period)
+    if not days:
+        return None
+    return datetime.now().astimezone() - timedelta(days=days)
+
+
+def _track_meta(path: str) -> dict:
+    """título/artista/álbum del índice para registrar la escucha."""
+    try:
+        idx = {it.get("path"): it for it in _load_index()}
+    except Exception:
+        idx = {}
+    it = idx.get(path) or {}
+    title = it.get("title_clean") or it.get("title") or Path(path).stem
+    return {
+        "title": title,
+        "artist": it.get("artist") or None,
+        "album": it.get("album") or None,
+    }
+
+
+def _log_play(path: str, title: str = None, artist: str = None, album: str = None) -> bool:
+    """Registra UNA escucha efectiva en el log JSONL (dedupe por pista/ventana).
+
+    Evita contar pausas repetidas sobre la misma pista dentro de
+    PLAY_LOG_DEDUPE_S. Nunca lanza: un fallo de escritura solo se loguea.
+    """
+    if not path or not _play_log_enabled():
+        return False
+    now_mono = time.monotonic()
+    with _PLAY_LOG_LOCK:
+        last_path = _PLAY_LOG_LAST.get("path")
+        if (last_path and _same_path(last_path, path)
+                and (now_mono - float(_PLAY_LOG_LAST.get("ts") or 0.0)) < PLAY_LOG_DEDUPE_S):
+            return False
+        meta = _track_meta(path)
+        entry = {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "title": title or meta["title"],
+            "artist": artist if artist is not None else meta["artist"],
+            "album": album if album is not None else meta["album"],
+            "path": path,
+        }
+        log_path = _play_log_path()
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.debug("No se pudo escribir music_play_log: %s", e)
+            return False
+        _PLAY_LOG_LAST["path"] = path
+        _PLAY_LOG_LAST["ts"] = now_mono
+    return True
+
+
+def _read_play_log(period: str = "all"):
+    """Lee el log y devuelve (entradas_del_periodo, since_iso_o_None)."""
+    p = _normalize_period(period)
+    cutoff = _period_cutoff(p)
+    since = cutoff.isoformat(timespec="seconds") if cutoff else None
+    log_path = _play_log_path()
+    if not log_path.exists():
+        return [], since
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except Exception as e:
+        logger.debug("No se pudo leer music_play_log: %s", e)
+        return [], since
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        try:
+            ts = datetime.fromisoformat(str(entry.get("timestamp") or ""))
+        except Exception:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.astimezone()
+        if cutoff is not None and ts < cutoff:
+            continue
+        entry["_ts"] = ts
+        entries.append(entry)
+    return entries, since
+
+
+def _top_from_log(entries: list, fields: tuple, limit: int) -> list:
+    """Agrupa las escuchas por los campos dados y devuelve el top por reproducciones."""
+    counts = Counter()
+    for e in entries:
+        key = tuple((e.get(f) or "").strip() for f in fields)
+        if not any(key):
+            continue
+        counts[key] += 1
+    max_n = limit if isinstance(limit, int) and limit > 0 else 10
+    return [
+        {**dict(zip(fields, key)), "plays": n}
+        for key, n in counts.most_common(max_n)
+    ]
+
+
 def favorites() -> dict:
     data = _load_prefs()
     favs = data.get("favorites", [])
@@ -195,14 +364,66 @@ def favorites() -> dict:
     return {"ok": True, "data": {"favorites": out, "count": len(out)}, "error": None}
 
 
-def music_stats(period: str = "today") -> dict:
-    """Estadísticas de escucha para el período (today|week|month|all)."""
+def music_stats(period: str = "today", limit: int = 10) -> dict:
+    """Estadísticas de escucha reales (log JSONL) + legacy de SQLite.
+
+    period: day|today|week|month|all (ventanas moviles: 24h / 7d / 30d / todo).
+    Devuelve top_track, top_songs, top_artists y top_albums del log, y si no
+    hay escuchas en el período lo indica en `message` sin inventar datos.
+    """
+    p = _normalize_period(period)
+    entries, since = _read_play_log(p)
+    plays = len(entries)
+    data = {}
+    # Datos legacy de SQLite (compatibilidad: total_listened_ms, top_tracks...).
     try:
-        stats = db.get_music_stats(period)
-        return {"ok": True, "data": stats, "error": None}
+        legacy = db.get_music_stats(period)
+        if isinstance(legacy, dict):
+            data.update(legacy)
     except Exception as e:
-        logger.error("music_stats fallo: %s", e)
-        return {"ok": False, "data": None, "error": str(e)}
+        logger.debug("music_stats legacy (db) no disponible: %s", e)
+
+    top_songs = _top_from_log(entries, ("title", "artist", "album"), limit)
+    data.update({
+        "period": p,
+        "since": since,
+        "plays": plays,
+        "unique_tracks": len({e.get("path") for e in entries}),
+        "top_track": top_songs[0] if top_songs else None,
+        "top_songs": top_songs,
+        "top_artists": _top_from_log(entries, ("artist",), limit),
+        "top_albums": _top_from_log(entries, ("album",), limit),
+        "log_path": str(_play_log_path()),
+    })
+    if not plays:
+        data["message"] = (
+            f"No hay escuchas registradas en el período '{p}'."
+            if p != "all" else "Todavía no hay escuchas registradas."
+        )
+    return {"ok": True, "data": data, "error": None}
+
+
+def music_top(period: str = "week", limit: int = 10) -> dict:
+    """Top N de canciones/artistas/álbumes escuchados en el período."""
+    p = _normalize_period(period)
+    entries, since = _read_play_log(p)
+    songs = _top_from_log(entries, ("title", "artist", "album"), limit)
+    return {
+        "ok": True,
+        "data": {
+            "period": p,
+            "since": since,
+            "count": len(entries),
+            "top_songs": songs,
+            "top_artists": _top_from_log(entries, ("artist",), limit),
+            "top_albums": _top_from_log(entries, ("album",), limit),
+            "message": None if songs else (
+                f"No hay escuchas registradas en el período '{p}'."
+                if p != "all" else "Todavía no hay escuchas registradas."
+            ),
+        },
+        "error": None,
+    }
 
 
 def music_play_favorite(limit: int = 5) -> dict:
@@ -230,13 +451,43 @@ def music_play_favorite(limit: int = 5) -> dict:
 
 def current_song() -> dict:
     p = _CURRENT_SONG.get("path")
+    state = {}
+    if not p:
+        # Arranque en frio: AIMP puede tener una pista cargada aunque Mochi
+        # aun no haya registrado nada (p. ej. pausada por el usuario).
+        try:
+            state = _aimp_now_playing()
+        except Exception:
+            state = {}
+        if state.get("playing"):
+            _adopt_aimp_track(state)
+            p = _CURRENT_SONG.get("path")
+        if not p:
+            p = state.get("path")
     if not p:
         return {"ok": False, "data": None, "error": "No hay canción sonando."}
+    if p == _AIMP_ADOPTED:
+        # AIMP tiene algo cargado pero su plugin no expone la ruta.
+        return {
+            "ok": True,
+            "data": {
+                "path": None,
+                "title": state.get("title") or "AIMP",
+                "artist": state.get("artist"),
+                "status": state.get("status") or "reproduciendo",
+            },
+            "error": None,
+        }
     items = _load_index()
     idx = {it["path"]: it for it in items}
     it = idx.get(p)
-    title = it["title"] if it else Path(p).stem
-    return {"ok": True, "data": {"path": p, "title": title}, "error": None}
+    title = it["title"] if it else (state.get("title") or Path(p).stem)
+    data = {"path": p, "title": title}
+    if state.get("artist"):
+        data["artist"] = state["artist"]
+    if state.get("status"):
+        data["status"] = state["status"]
+    return {"ok": True, "data": data, "error": None}
 
 
 def track_info() -> dict:
@@ -397,6 +648,23 @@ def _find_aimp() -> str | None:
     return None
 
 
+def _parse_track_number(raw) -> int | None:
+    """Convierte un tag de numero de pista variado ('3', '3/12', 3, (3,12)) a int."""
+    try:
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        # Formatos tipo "3/12" o "03"
+        text = text.split("/")[0].strip()
+        return int(text) if text.isdigit() else None
+    except Exception:
+        return None
+
+
 def build_index(force: bool = False) -> list:
     """Construye (o carga) el índice de canciones. Devuelve lista de dicts."""
     idx_path = _index_path()
@@ -421,6 +689,7 @@ def build_index(force: bool = False) -> list:
                 title = file_title
                 artist = None
                 album = None
+                track_num = None
                 try:
                     import mutagen
                     audio = mutagen.File(str(p))
@@ -443,6 +712,14 @@ def build_index(force: bool = False) -> list:
                             if val:
                                 album = str(val[0]) if isinstance(val, list) else str(val)
                                 break
+                        # Número de pista desde tags (FLAC/MP3/MP4)
+                        for key in ("tracknumber", "track", "TRCK", "trkn"):
+                            val = audio.get(key)
+                            if val:
+                                raw_num = val[0] if isinstance(val, list) else val
+                                track_num = _parse_track_number(raw_num)
+                                if track_num is not None:
+                                    break
                 except Exception:
                     pass  # Fallback al nombre de archivo
 
@@ -465,6 +742,7 @@ def build_index(force: bool = False) -> list:
                     "title_clean": title,     # Solo título limpio
                     "artist": artist,
                     "album": album,
+                    "track": track_num,
                     "title_norm": _normalize_text(title_display),
                     "title_tokens": _tokenize(title_display),
                     "title_clean_norm": _normalize_text(title),
@@ -479,17 +757,44 @@ def build_index(force: bool = False) -> list:
     try:
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
         idx_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        _remember_index(idx_path, items)
     except Exception as e:
         logger.warning("No se pudo guardar índice: %s", e)
     return items
 
 
+_INDEX_CACHE = {"path": None, "sig": None, "items": None}
+
+
+def _index_signature(idx_path: Path):
+    """Firma (mtime, tamano) del indice en disco; None si no existe."""
+    try:
+        st = idx_path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _remember_index(idx_path: Path, items: list) -> None:
+    _INDEX_CACHE["path"] = str(idx_path)
+    _INDEX_CACHE["sig"] = _index_signature(idx_path)
+    _INDEX_CACHE["items"] = items
+
+
 def _load_index() -> list:
+    """Carga el indice con cache en memoria; solo relee si cambia mtime/tamano."""
     idx_path = _index_path()
-    if idx_path.exists():
+    sig = _index_signature(idx_path)
+    if (sig is not None
+            and _INDEX_CACHE["items"] is not None
+            and _INDEX_CACHE["path"] == str(idx_path)
+            and _INDEX_CACHE["sig"] == sig):
+        return _INDEX_CACHE["items"]
+    if sig is not None:
         try:
             data = json.loads(idx_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
+                _remember_index(idx_path, data)
                 return data
         except Exception:
             pass
@@ -550,6 +855,71 @@ def _token_similarity(query_token: str, title_token: str) -> float:
     return ratio if ratio >= 0.78 else 0.0
 
 
+def _has_distinctive_match(query_tokens: list[str], title_tokens: list[str]) -> bool:
+    """True si un token largo/foneticamente distintivo de la consulta coincide.
+
+    Permite coberturas parciales solo cuando el token que coincide es
+    especifico (p.ej. 'disfunction' -> 'dysfunction'), no palabras genericas
+    como 'robot' que harian que 'Son of a robot' cayera en 'Young Robot'.
+    """
+    for qt in query_tokens:
+        if len(qt) < 7 and len(_phonetic_key(qt)) < 4:
+            continue
+        for tt in title_tokens:
+            if _token_similarity(qt, tt) >= 0.99:
+                return True
+    return False
+
+
+def _token_looks_like_variant(query_token: str, title_token: str) -> bool:
+    """True si dos tokens parecen la misma palabra cortada/mal transcrita.
+
+    Cubre 'car' -> 'carl' (prefijo) y 'bomber' -> 'barker' (misma inicial y
+    final). Evita que 'son' -> 'young' cuele como parecido solo por ratio.
+    """
+    if _token_similarity(query_token, title_token) >= 0.99:
+        return True
+    if abs(len(query_token) - len(title_token)) <= 2:
+        if query_token.startswith(title_token) or title_token.startswith(query_token):
+            return True
+        if query_token[:1] == title_token[:1] and query_token[-1:] == title_token[-1:]:
+            return difflib.SequenceMatcher(None, query_token, title_token).ratio() >= 0.45
+    return False
+
+
+def _tokens_partially_match(query_tokens: list[str], title_tokens: list[str]) -> bool:
+    """True si CADA token de la consulta parece una variante de alguno del titulo.
+
+    Se usa para no aceptar coincidencias parciales donde una palabra de la
+    consulta no tiene nada que ver (p.ej. 'Son of a robot' -> 'Young Robot').
+    """
+    if not query_tokens or not title_tokens:
+        return False
+    return all(
+        any(_token_looks_like_variant(qt, tt) for tt in title_tokens)
+        for qt in query_tokens
+    )
+
+
+def _album_similarity(query_album: str, item_album: str) -> float:
+    """Similitud estricta entre albumes, tolerante a typos y prefijos.
+
+    Compara la cadena compacta (sin espacios/acentos) para evitar falsos
+    positivos por tokens cortos parecidos (p.ej. 'scars' ~ 'cares').
+    Devuelve 0.0 si no hay coincidencia suficiente.
+    """
+    if not query_album or not item_album:
+        return 0.0
+    q = _normalize_text(query_album).replace(" ", "")
+    t = _normalize_text(item_album).replace(" ", "")
+    if not q or not t:
+        return 0.0
+    if q == t or q in t or t in q:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, q, t).ratio()
+    return ratio if ratio >= 0.85 else 0.0
+
+
 def _token_coverage(query_tokens: list[str], title_tokens: list[str]) -> float:
     """Fraccion de tokens de la consulta que aparecen en el titulo (sin reuso)."""
     if not query_tokens:
@@ -584,6 +954,80 @@ def _compact_ratio(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def _album_results(album_query: str, items: list, limit: int = None) -> list:
+    """Todas las pistas de un album real del indice, ordenadas por numero de pista.
+
+    Se usa cuando la consulta es solo el album (sin artista): "el album X".
+    Tolera typos en el nombre del album via _album_similarity().
+    """
+    scored = []
+    for it in items:
+        item_album = it.get("album")
+        if not item_album:
+            continue
+        sim = _album_similarity(album_query, item_album)
+        if sim > 0:
+            scored.append((sim, it))
+    scored.sort(key=lambda x: (
+        x[1].get("track") is None,
+        x[1].get("track") if x[1].get("track") is not None else 0,
+        x[1].get("title", ""),
+    ))
+    out = [it for _sim, it in scored]
+    return out[:limit] if limit else out
+
+
+def _album_mode_limit(limit) -> int | None:
+    """Limite efectivo para busqueda por album.
+
+    El default de search() (5) se interpreta como "album completo"; un limite
+    explicito distinto se respeta. <=0 o None tambien significa sin limite.
+    """
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0 or value == 5:
+        return None
+    return value
+
+
+def _album_name_matches_query(query: str, album: str) -> bool:
+    """Comparacion estricta consulta<->album para inferir "la consulta ES un album".
+
+    Mas estricta que _album_similarity(): no acepta que un album corto ("AM")
+    aparezca dentro de una consulta larga ("doing the sAMe things...").
+    """
+    q = _normalize_text(query).replace(" ", "")
+    t = _normalize_text(album).replace(" ", "")
+    if not q or not t:
+        return False
+    if q == t:
+        return True
+    if len(t) < 5:
+        return False  # albumes muy cortos: solo por igualdad exacta
+    if q.startswith(t) or t.startswith(q):
+        return True
+    return difflib.SequenceMatcher(None, q, t).ratio() >= 0.85
+
+
+def _query_is_album_only(query: str, items: list) -> bool:
+    """True si la consulta es el nombre de un album real y no un titulo exacto.
+
+    Permite que "Meteora" devuelva el disco entero en lugar de 0 resultados,
+    sin secuestrar busquedas de canciones cuyo titulo coincide tal cual ni
+    consultas largas que solo contienen un album corto por casualidad.
+    """
+    compact = _normalize_text(query).replace(" ", "")
+    if not compact:
+        return False
+    for it in items:
+        title = it.get("title_clean") or it.get("title") or ""
+        if _normalize_text(title).replace(" ", "") == compact:
+            return False
+    return any(_album_name_matches_query(query, it.get("album")) for it in items)
+
+
 def search(query: str, limit: int = 5, album: str = None) -> list:
     """Busqueda con confianza minima por titulo/artista/album.
 
@@ -597,8 +1041,19 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
         limit: Maximo numero de resultados (default 5).
         album: Filtro opcional por nombre de album (coincidencia parcial tolerante).
     """
+    query = (query or "").strip()
+    album = (album or "").strip() or None
+    items = _load_index()
+    if not items:
+        items = build_index(force=True)
+
+    # Album sin artista: devolver el disco completo por numero de pista.
+    if not query and album:
+        return _album_results(album, items, _album_mode_limit(limit))
     if not query:
         return []
+    if album is None and _query_is_album_only(query, items):
+        return _album_results(query, items, _album_mode_limit(limit))
     q_artist, q_song = _split_search_parts(query)
     if q_artist:
         q_artist_core = _core_tokens(_tokenize(q_artist))
@@ -613,9 +1068,16 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
     # Album filter opcional
     q_album_core = _core_tokens(_tokenize(album)) if album else []
 
-    items = _load_index()
-    if not items:
-        items = build_index(force=True)
+    # ¿La biblioteca tiene tags de album reales que coincidan con el filtro?
+    # Si es así, el album actúa como filtro estricto (solo sus pistas).
+    strict_album = False
+    if q_album_core:
+        for it in items:
+            a = it.get("album")
+            if a and _album_similarity(album, a) > 0:
+                strict_album = True
+                break
+
     scored = []
     for it in items:
         # Usar metadatos del índice si están disponibles, si no fallback a split del título
@@ -631,6 +1093,23 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
         item_album = it.get("album")
         item_album_core = _core_tokens(_tokenize(item_album)) if item_album else []
 
+        # Filtro por album real (tag). Se aplica antes de la heuristica de
+        # titulo/artista: si el album coincide, la pista pertenece al filtro.
+        album_cov = 0.0
+        has_album_tag = False
+        album_by_artist = False
+        if q_album_core:
+            if item_album_core:
+                has_album_tag = True
+                album_cov = _album_similarity(album, item_album)
+                if album_cov == 0:
+                    continue  # Album distinto: descartar
+            else:
+                # Pista sin tag de album. Si la biblioteca tiene el album real,
+                # esta pista no pertenece al filtro: excluirla.
+                if strict_album:
+                    continue
+
         # Compact strings for fuzzy matching
         item_full_compact = _normalize_text(f"{item_artist} {item_song}").replace(" ", "") if item_artist else _normalize_text(item_song).replace(" ", "")
         item_song_compact = _normalize_text(item_song).replace(" ", "")
@@ -645,24 +1124,91 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
             if title_cov < 0.5 or artist_cov < 0.5:
                 continue
             confidence = 0.68 * title_cov + 0.27 * artist_cov + 0.05 * full_ratio
+            title_match = title_cov
         else:
             # Consulta libre: puede ser titulo, titulo+artista o solo artista.
             artist_cov = _token_coverage(q_song_core, item_artist_core)
             title_cov = _token_coverage(q_song_core, item_song_core)
+            title_match = 0.0
 
-            # "Hail The Sun Devour Disfunction" sin guion: quitar el prefijo
-            # del artista y puntuar el resto como titulo.
-            if artist_cov >= 0.99 and item_artist_core:
-                rest = list(q_song_core)
-                for token in item_artist_core:
+            # La consulta puede incluir al artista ("... de Dance Gavin Dance").
+            # Quitarlo del lado del titulo evita que sus palabras inflen la
+            # cobertura y que dos canciones del mismo artista empaten.
+            rest = list(q_song_core)
+            rest_item = list(item_song_core)
+            embedded_artist = item_artist_core
+            if embedded_artist:
+                removed = 0
+                for token in embedded_artist:
                     if token in rest:
                         rest.remove(token)
-                if rest:
-                    rest_cov = _token_coverage(rest, item_song_core)
-                    if rest_cov > title_cov:
-                        title_cov = rest_cov
+                        removed += 1
+                if item_artist_core and removed == len(item_artist_core):
+                    # El artista de la consulta esta completo: cuenta como match.
+                    artist_cov = 1.0
+            else:
+                # Sin tags ni " - ": detectar sufijo "Titulo   Artista" y
+                # comparar solo la parte del titulo.
+                max_suffix = min(len(rest), len(rest_item))
+                for size in range(max_suffix, 1, -1):
+                    if rest[-size:] == rest_item[-size:]:
+                        embedded_artist = rest[-size:]
+                        del rest[-size:]
+                        del rest_item[-size:]
+                        break
+            if rest and rest_item:
+                rest_cov = _token_coverage(rest, rest_item)
+                if rest_cov > title_cov or (embedded_artist and not item_artist_core):
+                    title_cov = rest_cov
+                if embedded_artist and not item_artist_core:
+                    artist_cov = 1.0
+            else:
+                rest_cov = 0.0
+            # Tokens del titulo que sobran tras quitar el artista: sirven para
+            # desempatar dentro de un album (el disco entero comparte confianza).
+            title_match = rest_cov
 
-            if title_cov >= 0.5:
+            # Fallback de album solo cuando el item NO tiene tag de album:
+            # intento de coincidencia tolerante contra titulo+artista.
+            if q_album_core and not has_album_tag and album_cov == 0:
+                item_full_core = _core_tokens(_tokenize(f"{item_artist} {item_song}"))
+                album_cov = _token_coverage(q_album_core, item_full_core)
+                # Si tampoco hay match en titulo+artista, pero el artista de la
+                # consulta coincide bien con el del track, se usa como proxy
+                # ("album de este artista") para bibliotecas sin tags.
+                if album_cov == 0 and artist_cov >= 0.5:
+                    album_by_artist = True
+                    album_cov = artist_cov
+
+            # Umbral algo mas laxo solo si el artista coincide y el titulo que
+            # queda es corto (errores tipo "Car Bomber" -> "Carl Barker").
+            # Si hay coincidencia de album (incluso fallback), bajamos el umbral.
+            tagged_artist_exact = bool(item_artist_core and artist_cov >= 0.99)
+            required = 0.5
+            if tagged_artist_exact and len(rest) <= 2:
+                required = 0.4
+            # Con album match: umbral mas bajo para permitir typos en artista/titulo
+            if album_cov > 0:
+                required = min(required, 0.35)
+
+            # Coincidencia debil: si el titulo solo cubre parte de la consulta,
+            # exigir que TODAS las palabras restantes se parezcan algo al titulo,
+            # o un token distintivo, o similitud global alta. Asi "Son of a robot"
+            # no cae en "Young Robot" pero "Car Bomber" si puede llegar a
+            # "Carl Barker".
+            # Con album match: saltamos esta comprobacion estricta.
+            if album_cov == 0 and (title_cov < 0.65
+                    and best_ratio < 0.86
+                    and rest and rest_item
+                    and not _tokens_partially_match(rest, rest_item)
+                    and not _has_distinctive_match(rest, rest_item)):
+                continue
+
+            if strict_album and has_album_tag:
+                # Album real coincide: es la senal autoritativa. Incluir la pista
+                # aunque el titulo/artista tengan typos de voz.
+                confidence = 0.55 + 0.35 * album_cov
+            elif title_cov >= required:
                 confidence = (
                     0.72 * title_cov + 0.13 * artist_cov + 0.15 * best_ratio
                 )
@@ -672,23 +1218,36 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
             elif artist_cov >= 0.99 and q_song_core:
                 # Solo artista: devuelve su repertorio, con confianza baja.
                 confidence = 0.40
+            elif album_cov > 0 and artist_cov >= 0.5 and q_song_core:
+                # Album match + artista parcial: permite buscar album con typos en artista.
+                # Confianza suficiente para pasar MIN_SEARCH_CONFIDENCE (0.40).
+                confidence = 0.42
             else:
                 continue
 
-        # Album scoring / filtering
-        if q_album_core:
-            album_cov = _token_coverage(q_album_core, item_album_core)
-            if album_cov == 0:
-                continue  # No match en album -> descartar
-            # Boost confianza si coincide album
-            confidence = 0.5 * confidence + 0.5 * album_cov
+        # Aplicar boost de album a la confianza final
+        if q_album_core and album_cov > 0 and not (strict_album and has_album_tag):
+            boost = 0.20 if has_album_tag else 0.10
+            confidence = min(1.0, confidence + boost * album_cov)
 
         if q_full_compact and q_full_compact in {item_full_compact, item_song_compact}:
             confidence = 1.0
+            title_match = 1.0
         if confidence >= MIN_SEARCH_CONFIDENCE:
-            scored.append((confidence, it))
-    scored.sort(key=lambda x: (-x[0], x[1].get("title", "")))
-    return [it for _s, it in scored[:limit]]
+            scored.append((confidence, it, title_match))
+    if strict_album:
+        # Dentro de un album real todas las pistas empatan en confianza: primero
+        # las que coinciden con el titulo pedido y luego por numero de pista
+        # (asi "de function" gana a las demas y "el album X" queda en orden).
+        scored.sort(key=lambda x: (
+            -x[2],
+            x[1].get("track") is None,
+            x[1].get("track") if x[1].get("track") is not None else 0,
+            x[1].get("title", ""),
+        ))
+    else:
+        scored.sort(key=lambda x: (-x[0], x[1].get("title", "")))
+    return [it for _s, it, _m in scored[:limit]]
 
 
 # --- Cola de reproduccion (PLAY_QUEUE) ---------------------------------
@@ -701,6 +1260,13 @@ _QUEUE_LOCK = threading.RLock()
 _QUEUE_WATCHER = {"thread": None}
 _QUEUE_CURRENT_START = {"path": None, "ts": 0.0}
 _QUEUE_LAST_START = {"ts": 0.0}
+# Marca "cola suspendida": tras un stop explicito el watcher no debe tomar la
+# parada como fin de pista ni avanzar a la siguiente encolada.
+_QUEUE_PAUSED = {"flag": False}
+# Historial breve de pistas reproducidas (para "previous" en la cola).
+# Entradas: {"path", "title", "ts"}. Máx. 50 para no crecer indefinidamente.
+_PLAY_HISTORY: list = []
+_MAX_HISTORY = 50
 # Margen de fin de cola configurable: posición actual >= duracion - QUEUE_END_MARGIN_MS ms
 # Rango recomendado: 1500–2000 ms para evitar cambios de pista prematuros.
 # Se lee también del entorno MUSIC_QUEUE_END_MARGIN_MS si se desea sobreescribir.
@@ -811,10 +1377,19 @@ def _index_path_for_title(title: str, artist: str = None) -> str | None:
 
 
 def _same_path(a: str, b: str) -> bool:
+    # Guarda temprana: rutas vacías/None no se resuelven (Path("") == CWD) ni
+    # provocan I/O innecesario en el watcher.
+    if not a or not b:
+        return False
     try:
-        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+        pa = Path(a).resolve()
+        pb = Path(b).resolve()
+        return pa == pb or os.path.normcase(str(pa)) == os.path.normcase(str(pb))
     except Exception:
-        return a == b
+        try:
+            return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+        except Exception:
+            return a == b
 
 
 _AIMP_ADOPTED = "<aimp-en-curso>"
@@ -850,6 +1425,44 @@ def _split_artist_title(title: str):
         artist, song = title.split(" - ", 1)
         return artist.strip() or None, song.strip() or title
     return None, title
+
+
+def _remote_matches_internal(track: dict) -> bool:
+    """True si los metadatos remotos parecen ser la pista interna actual.
+
+    Se usa para respaldar `_CURRENT_SONG["path"]` solo cuando AIMP no reporta
+    ruta pero el título/artista remotos coinciden con la pista interna. Así no
+    se confunde una pista externa distinta con la última reproducida por Mochi.
+    """
+    internal = _CURRENT_SONG.get("path")
+    if not internal or internal == _AIMP_ADOPTED:
+        return False
+    r_title = _normalize_text((track or {}).get("title") or "")
+    r_artist = _normalize_text((track or {}).get("artist") or "")
+    if not r_title:
+        return False
+    try:
+        idx = {it["path"]: it for it in _load_index()}
+        item = idx.get(internal)
+    except Exception:
+        item = None
+    if item:
+        i_title = item.get("title_clean_norm") or item.get("title_norm") or ""
+        i_artist = item.get("artist_norm") or ""
+    else:
+        i_title = _normalize_text(Path(internal).stem)
+        i_artist = ""
+    r_compact = r_title.replace(" ", "")
+    i_compact = (i_title or "").replace(" ", "")
+    if not r_compact or not i_compact:
+        return False
+    if r_compact != i_compact and _compact_ratio(r_compact, i_compact) < 0.9:
+        return False
+    if r_artist and i_artist:
+        ra, ia = r_artist.replace(" ", ""), i_artist.replace(" ", "")
+        if ra != ia and _compact_ratio(ra, ia) < 0.8 and ra not in ia and ia not in ra:
+            return False
+    return True
 
 
 def _aimp_now_playing() -> dict:
@@ -896,6 +1509,8 @@ def _aimp_now_playing() -> dict:
             info["artist"] = track.get("artist")
             if not info["path"]:
                 info["path"] = _remote_track_path()
+            if not info["path"] and _remote_matches_internal(track):
+                info["path"] = _CURRENT_SONG.get("path")
         return info
     if _aimp_running():
         info["playing"] = True
@@ -1069,6 +1684,9 @@ def _queue_advance_once(force: bool = False):
     Tras MAX_QUEUE_RETRIES: loggea error, descarta la pista (dead-letter).
     """
     # Chequeo rápido sin lock para el caso común (pista en curso no terminó)
+    if not force and _QUEUE_PAUSED["flag"]:
+        # stop explicito: no interpretar la parada como fin de pista.
+        return None
     current = _CURRENT_SONG.get("path")
     if not force and current and not _track_finished(current):
         return None
@@ -1114,12 +1732,16 @@ def _queue_advance_once(force: bool = False):
         
         # Éxito: consumir la pista de la cola
         if PLAY_QUEUE and _same_path(PLAY_QUEUE[0]["path"], path):
+            # Añadir la pista actual (la que termina) al historial ANTES de avanzar
+            if current and current != _AIMP_ADOPTED:
+                current_title = _CURRENT_SONG.get("title") or Path(current).stem
+                _add_to_history(current, current_title)
             PLAY_QUEUE.pop(0)
             _TRACK_FINISH_COUNTER.pop(path, None)  # limpiar contador de repeat
         else:
             logger.warning("Cola cambiada antes de consumir; no se avanza: %s", path)
             return None
-    
+        
     # Fuera del lock: actualizar timestamps y registrar reproducción
     _QUEUE_LAST_START["ts"] = time.monotonic()
     record_play(path)
@@ -1171,6 +1793,17 @@ def _queue_public() -> list:
         ]
 
 
+def _add_to_history(path: str, title: str = None) -> None:
+    """Añade una pista al historial de reproducción (para 'previous')."""
+    if not path:
+        return
+    entry = {"path": path, "title": title or Path(path).stem, "ts": time.monotonic()}
+    with _QUEUE_LOCK:
+        _PLAY_HISTORY.append(entry)
+        if len(_PLAY_HISTORY) > _MAX_HISTORY:
+            _PLAY_HISTORY.pop(0)
+
+
 def get_queue() -> dict:
     queue = _queue_public()
     return {"ok": True, "data": {"queue": queue, "count": len(queue)}, "error": None}
@@ -1183,40 +1816,180 @@ def clear_queue() -> dict:
     return {"ok": True, "data": {"cleared": removed}, "error": None}
 
 
+ENQUEUE_MIN_TITLE_COV = 0.30  # cobertura minima del titulo para encolar
+
+
+def _title_coverage_for_query(query: str, item: dict) -> float:
+    """Cobertura del titulo de la pista respecto a la consulta (sin el artista).
+
+    Sirve de red de seguridad en enqueue_tracks(): si la consulta no cubre
+    nada del titulo devuelve ~0 y la pista se trata como no encontrada, en
+    lugar de encolar una cancion totalmente distinta.
+    """
+    _q_artist, q_song = _split_search_parts(query)
+    q_tokens = _core_tokens(_tokenize(q_song)) if q_song else []
+    if not q_tokens:
+        return 1.0  # consulta vacia: nada que exigir
+    item_title = item.get("title_clean") or item.get("title") or ""
+    item_tokens = _core_tokens(_tokenize(item_title))
+    item_artist = item.get("artist")
+    if item_artist:
+        artist_tokens = _core_tokens(_tokenize(item_artist))
+    else:
+        artist_tokens = _core_tokens(_tokenize(_split_search_parts(item.get("title") or "")[0]))
+    rest = [t for t in q_tokens if t not in artist_tokens]
+    if not rest:
+        return 1.0  # la consulta era solo el artista
+    return _token_coverage(rest, item_tokens)
+
+
+def _is_semantic_duplicate(item: dict, entry_title: str, entry_artist: str = None) -> bool:
+    """True si la pista del indice y la entrada de cola son la misma cancion.
+
+    Compara artista + titulo normalizados (sin guiones bajos, puntuacion,
+    mayusculas ni tildes). Si el artista no coincide, no se considera duplicado
+    (mismo titulo de otro artista si puede encolarse). No confunde versiones
+    distintas ('(Live)', 'Remix') porque exige titulo igual, no contenido.
+    """
+    a1 = _normalize_text(item.get("artist") or "")
+    t1 = _normalize_text(item.get("title_clean") or item.get("title") or "")
+    if entry_artist is not None:
+        a2, t2 = _normalize_text(entry_artist), _normalize_text(entry_title)
+        if a2 and t2.startswith(a2):
+            t2 = t2[len(a2):].strip()
+    else:
+        a2, t2 = _split_search_parts(entry_title)
+        a2, t2 = _normalize_text(a2), _normalize_text(t2)
+    if not t1 or not t2:
+        return False
+    if a1 and a2 and a1 != a2:
+        return False
+    if t1 == t2:
+        return True
+    # Entrada sin "Artista - " (p.ej. nombre de archivo con '_'): aceptar
+    # contencion solo si el artista del indice aparece tambien en la entrada.
+    if not a2 and len(t1) >= 8 and t1 in t2:
+        entry_norm = _normalize_text(entry_title)
+        if not a1 or a1 in entry_norm:
+            return True
+    return False
+
+
 def enqueue_tracks(queries) -> dict:
-    """Busca cada query en MUSICAPAPA y las encola EN ORDEN, sin cortar la actual."""
+    """Busca cada query y la encola EN ORDEN, sin cortar la actual.
+
+    Evita duplicados: si la pista ya esta en PLAY_QUEUE o sonando, no se
+    vuelve a insertar. `data["results"]` devuelve el estado por consulta
+    (added | duplicate | not_found) para que el asistente no lea una pista
+    omitida como si fuera otra cancion. Una coincidencia con cobertura de
+    titulo muy baja se trata como not_found (evita falsos positivos).
+    """
     if isinstance(queries, str):
         queries = [queries]
     if not queries:
         return {"ok": False, "data": {"queue": _queue_public()}, "error": "Lista de canciones vacia."}
-    added, not_found = [], []
+
+    added, not_found, duplicates, results = [], [], [], []
+    state = _aimp_now_playing()
+    playing_path = state.get("path") if state.get("playing") else None
+    if not playing_path and state.get("playing"):
+        fallback = _CURRENT_SONG.get("path")
+        if fallback and fallback != _AIMP_ADOPTED:
+            playing_path = fallback
+
     for q in queries:
         q = (q or "").strip()
         if not q:
             continue
         res = search(q, limit=1)
+        if res and _title_coverage_for_query(q, res[0]) < ENQUEUE_MIN_TITLE_COV:
+            # Coincidencia demasiado debil: mejor not_found que encolar otra cancion.
+            res = []
         if not res:
             not_found.append(q)
+            results.append({"query": q, "status": "not_found", "title": None})
             continue
         it = res[0]
+        path = it["path"]
+        title = it.get("title") or Path(path).stem
+
+        if playing_path and _same_path(playing_path, path):
+            duplicates.append(title)
+            results.append({
+                "query": q,
+                "status": "duplicate",
+                "title": title,
+                "reason": "playing",
+            })
+            continue
+        # Misma cancion sonando aunque la ruta difiera (otra copia/otro tag).
+        if state.get("playing") and state.get("title") and _is_semantic_duplicate(
+            it, state.get("title"), state.get("artist")
+        ):
+            duplicates.append(title)
+            results.append({
+                "query": q,
+                "status": "duplicate",
+                "title": title,
+                "reason": "playing",
+            })
+            continue
+
         entry = {
-            "path": it["path"],
-            "title": it.get("title") or Path(it["path"]).stem,
-            "ext": it.get("ext") or Path(it["path"]).suffix.lower().lstrip("."),
+            "path": path,
+            "title": title,
+            "ext": it.get("ext") or Path(path).suffix.lower().lstrip("."),
             "query": q,
             "retries": 0,  # contador de reintentos para backoff
         }
         with _QUEUE_LOCK:
+            existing = next(
+                (
+                    e for e in PLAY_QUEUE
+                    if _same_path(e.get("path"), path)
+                    or _is_semantic_duplicate(it, e.get("title") or "")
+                ),
+                None,
+            )
+            if existing is not None:
+                existing_title = existing.get("title") or title
+                duplicates.append(existing_title)
+                results.append({
+                    "query": q,
+                    "status": "duplicate",
+                    "title": existing_title,
+                    "reason": "in_queue",
+                })
+                continue
             PLAY_QUEUE.append(entry)
         added.append(entry)
+        results.append({"query": q, "status": "added", "title": title})
+
     if not added:
+        if duplicates:
+            # Todo lo pedido ya estaba en cola o sonando: no es un fallo.
+            return {
+                "ok": True,
+                "data": {
+                    "added": [],
+                    "duplicates": duplicates,
+                    "not_found": not_found,
+                    "results": results,
+                    "queue": _queue_public(),
+                },
+                "error": None,
+            }
         return {
             "ok": False,
-            "data": {"queue": _queue_public(), "not_found": not_found},
+            "data": {
+                "queue": _queue_public(),
+                "not_found": not_found,
+                "duplicates": duplicates,
+                "results": results,
+            },
             "error": "No encontre ninguna de esas canciones en MUSICAPAPA.",
         }
     _start_queue_watcher()
-    state = _aimp_now_playing()
     if state.get("playing"):
         # Hay una pista previa en AIMP (posiblemente puesta por el usuario):
         # encolar sin pisarla y sincronizar el watcher con esa pista.
@@ -1227,7 +2000,9 @@ def enqueue_tracks(queries) -> dict:
         "ok": True,
         "data": {
             "added": [{"title": a["title"], "path": a["path"], "format": a["ext"]} for a in added],
+            "duplicates": duplicates,
             "not_found": not_found,
+            "results": results,
             "queue": _queue_public(),
         },
         "error": None,
@@ -1406,16 +2181,18 @@ def queue_remove(query_or_index=None) -> dict:
 
 
 
-def play(query_or_path: str) -> dict:
+def play(query_or_path: str, restart: bool = False) -> dict:
     """Reproduce una pista directamente, deteniendo la actual si existe.
 
     No altera la cola PLAY_QUEUE: es para reproducción directa bajo demanda.
 
     Si la pista solicitada ya está cargada en AIMP:
-    - Si está sonando: devuelve status "already_playing" sin reiniciar.
-    - Si está en pausa: reanuda y devuelve status "resumed".
-    Solo reinicia si es una pista distinta o si falla la detección remota.
+    - Si está sonando y restart=False: devuelve status "already_playing" sin reiniciar.
+    - Si está en pausa y restart=False: reanuda y devuelve status "resumed".
+    Si restart=True, detiene y fuerza el inicio de la pista.
     """
+    restart = _as_bool(restart)
+
     # 1. Resolver la ruta destino (path a reproducir)
     target_path = None
     target_title = None
@@ -1438,8 +2215,8 @@ def play(query_or_path: str) -> dict:
     except Exception:
         current = {"playing": False, "status": "detenido", "path": None, "title": None}
 
-    # 3. Si ya es la misma pista cargada
-    if current.get("path") and _same_path(current["path"], target_path):
+    # 3. Si ya es la misma pista cargada y no se pidió reinicio explícito
+    if not restart and current.get("path") and _same_path(current["path"], target_path):
         status = current.get("status", "detenido")
         if status == "reproduciendo":
             # Ya está sonando → no reiniciar
@@ -1471,7 +2248,13 @@ def play(query_or_path: str) -> dict:
             }
         # Otros estados (detenido, etc.) → caer al flujo normal
 
-    # 4. Pista distinta (o no se pudo detectar) → flujo normal: stop + play nueva
+    # 4. Pista distinta o reinicio explícito → detener y arrancar de nuevo.
+    # Limpiar el tracking de la pista anterior y de la objetivo para que
+    # _track_finished() no dispare por posiciones residuales (p.ej. restart).
+    for stale in {p for p in (current.get("path"), target_path) if p}:
+        _TRACK_LAST_POS.pop(stale, None)
+        _TRACK_FINISH_COUNTER.pop(stale, None)
+
     try:
         control("stop")
     except Exception:
@@ -1485,51 +2268,156 @@ def play(query_or_path: str) -> dict:
     return {"ok": ok, "data": {"path": target_path, "title": target_title}, "error": None if ok else "No se pudo abrir AIMP"}
 
 
+def _pause_queue_after_stop() -> None:
+    """Suspende la cola tras un stop explicito (no cuenta como fin de pista)."""
+    _QUEUE_PAUSED["flag"] = True
+    current = _CURRENT_SONG.get("path")
+    if current:
+        _TRACK_LAST_POS.pop(current, None)
+        _TRACK_FINISH_COUNTER.pop(current, None)
+
+
 def control(action: str) -> dict:
     action = (action or "").lower().strip()
-    # Intentar API remota primero (AIMP WebControl)
+    # Normalizar sinonimos (incluye 'resume'/'toggle', que usa el asistente).
+    aliases = {
+        "siguiente": "next", "next": "next",
+        "anterior": "prev", "prev": "prev", "previous": "prev",
+        "pausa": "pause", "pause": "pause",
+        "play": "play",
+        "resume": "resume", "reanudar": "resume", "reanuda": "resume",
+        "continuar": "resume", "continue": "resume",
+        "toggle": "toggle", "alternar": "toggle", "playpause": "toggle",
+        "play_pause": "toggle", "play-pause": "toggle",
+        "stop": "stop", "detener": "stop",
+        "quit": "quit", "salir": "quit",
+        "repetir": "repeat", "repeat": "repeat", "loop": "repeat",
+    }
+    cmd = aliases.get(action, action)
+
+    # previous: primero intenta historial de cola; si no hay, delega a AIMP.
+    if cmd == "prev":
+        # 1. Usar historial interno de la cola si existe.
+        with _QUEUE_LOCK:
+            if _PLAY_HISTORY:
+                prev_entry = _PLAY_HISTORY.pop()
+                prev_path = prev_entry["path"]
+                prev_title = prev_entry.get("title")
+                # La pista actual (si hay) va al frente de la cola para poder volver.
+                current = _CURRENT_SONG.get("path")
+                if current and current != _AIMP_ADOPTED and current != prev_path:
+                    # Evitar duplicados en la cola
+                    exists = any(_same_path(e.get("path"), current) for e in PLAY_QUEUE)
+                    if not exists:
+                        PLAY_QUEUE.insert(0, {"path": current, "title": _CURRENT_SONG.get("title") or Path(current).stem, "ext": Path(current).suffix.lower().lstrip("."), "retries": 0})
+                # Reproducir la anterior
+                _disable_repeat()
+                ok = _play_file(prev_path)
+                if ok:
+                    record_play(prev_path)
+                    _QUEUE_LAST_START["ts"] = time.monotonic()
+                    return {
+                        "ok": True,
+                        "data": {
+                            "action": action,
+                            "via": "history",
+                            "played": prev_title or Path(prev_path).stem,
+                            "path": prev_path,
+                        },
+                        "error": None,
+                    }
+                return {"ok": False, "data": {"action": action}, "error": "No se pudo reproducir la pista anterior."}
+        # 2. Sin historial: delegar a AIMP WebControl.
+        if _remote_available():
+            ok, _ = _remote_request("POST", "/player/previous")
+            if ok:
+                # Adoptar la nueva pista que AIMP reporta
+                try:
+                    state = _aimp_now_playing()
+                    if state.get("playing") and state.get("path"):
+                        _adopt_aimp_track(state)
+                except Exception:
+                    pass
+                return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
+
+    # next: si hay pistas encoladas, consumirlas (misma ruta que skip()).
+    # Asi 'siguiente' respeta PLAY_QUEUE e historial en vez de saltar en AIMP.
+    if cmd == "next":
+        with _QUEUE_LOCK:
+            has_queue = bool(PLAY_QUEUE)
+        if has_queue:
+            res = skip()
+            if isinstance(res.get("data"), dict):
+                res["data"]["action"] = action
+            return res
+
+    # Intentar API remota primero (AIMP WebControl) para el resto de acciones.
     if _remote_available():
-        if action in ("siguiente", "next"):
+        if cmd == "next":
             ok, _ = _remote_request("POST", "/player/next")
             if ok:
                 return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
-        if action in ("anterior", "prev"):
-            ok, _ = _remote_request("POST", "/player/previous")
-            if ok:
-                return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
-        if action in ("pausa", "pause", "play", "reanuda"):
+        if cmd in ("resume", "play", "pause", "toggle"):
+            if cmd in ("resume", "play", "pause"):
+                # /player/playpause es un toggle: comprobar el estado real para
+                # que 'resume' no pause lo que ya suena ni 'pause' lo reanude.
+                try:
+                    state = _aimp_now_playing()
+                except Exception:
+                    state = {}
+                status = state.get("status")
+                if cmd in ("resume", "play") and status == "reproduciendo":
+                    return {
+                        "ok": True,
+                        "data": {"action": action, "status": "already_playing", "via": "remote"},
+                        "error": None,
+                    }
+                if cmd == "pause" and status == "pausado":
+                    return {
+                        "ok": True,
+                        "data": {"action": action, "status": "already_paused", "via": "remote"},
+                        "error": None,
+                    }
+                if not state.get("playing") and not state.get("path"):
+                    return {
+                        "ok": False,
+                        "data": {"action": action},
+                        "error": "No hay ninguna canción cargada en AIMP.",
+                    }
             ok, _ = _remote_request("POST", "/player/playpause")
             if ok:
                 return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
-        if action in ("stop", "detener"):
+        if cmd == "stop":
             ok, _ = _remote_request("POST", "/player/stop")
             if ok:
-                return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
-        if action in ("repetir", "repeat", "loop"):
+                _pause_queue_after_stop()
+                return {
+                    "ok": True,
+                    "data": {"action": action, "via": "remote", "queue_paused": True},
+                    "error": None,
+                }
+        if cmd == "repeat":
             ok, _ = _remote_request("POST", "/player/repeat", {"mode": 1})
             if ok:
                 return {"ok": True, "data": {"action": action, "via": "remote"}, "error": None}
     # Fallback CLI
     mapping = {
-        "siguiente": "/NEXT",
         "next": "/NEXT",
-        "anterior": "/PREV",
         "prev": "/PREV",
-        "pausa": "/PAUSE",
         "pause": "/PAUSE",
         "play": "/PLAY",
-        "reanuda": "/PLAY",
+        "resume": "/PLAY",
+        "toggle": "/PLAYPAUSE",
         "stop": "/STOP",
-        "detener": "/STOP",
-        "salir": "/QUIT",
         "quit": "/QUIT",
-        "repetir": "/REPEAT",
         "repeat": "/REPEAT",
-        "loop": "/REPEAT",
     }
-    if action not in mapping:
+    if cmd not in mapping:
         return {"ok": False, "data": None, "error": f"Acción desconocida: {action}"}
-    ok = _aimp_cmd(mapping[action])
+    ok = _aimp_cmd(mapping[cmd])
+    if ok and cmd == "stop":
+        _pause_queue_after_stop()
+        return {"ok": True, "data": {"action": action, "via": "cli", "queue_paused": True}, "error": None}
     return {"ok": ok, "data": {"action": action, "via": "cli"}, "error": None if ok else "AIMP no disponible"}
 
 
@@ -1645,6 +2533,9 @@ def skip() -> dict:
     if queued is not None:
         # Fuera del lock: cerrar la reproducción anterior y registrar la nueva.
         if current:
+            # Añadir la pista actual (la que se salta) al historial
+            current_title = _CURRENT_SONG.get("title") or (Path(current).stem if current else "")
+            _add_to_history(current, current_title)
             _TRACK_LAST_POS.pop(current, None)
             _TRACK_FINISH_COUNTER.pop(current, None)
             _record_track_completion(current, completed=False)
@@ -1653,6 +2544,7 @@ def skip() -> dict:
 
         actual_title = (state or {}).get("title") or title
         actual_path = (state or {}).get("path") or expected_path
+
         return {
             "ok": True,
             "data": {
@@ -1791,6 +2683,10 @@ def queue_play(index: int = 1) -> dict:
                     "error": "La cola cambio antes de confirmar la reproduccion.",
                 }
             # Eliminar indices 0..index-1 (las anteriores + la elegida)
+            discarded_titles = [
+                (e.get("title") or Path(e.get("path") or "").stem)
+                for e in PLAY_QUEUE[:index - 1]
+            ]
             for _ in range(index):
                 if PLAY_QUEUE:
                     PLAY_QUEUE.pop(0)
@@ -1817,6 +2713,11 @@ def queue_play(index: int = 1) -> dict:
             "path": actual_path,
             "index": index,
             "discarded_count": discarded_count,
+            "discarded": discarded_titles,
+            "note": (
+                f"Se descartaron {discarded_count} pista(s) anterior(es) de la cola"
+                if discarded_count else "Se reprodujo la primera pista de la cola"
+            ),
             "verified": bool(verified),
             "queue": _queue_public(),
             "count": len(_queue_public()),

@@ -2585,12 +2585,19 @@ SCHEMA_CLOSE_APP = {
 
 # --- Música (AIMP) --- wrappers delgados sobre music.py ---
 def music_search(query: str, limit: int = 5, album: str = None):
-    res = music.search(query, limit, album)
+    # Si se filtra por album y NO se especifico limit explicitamente (usa default 5),
+    # usar limite alto (50) para obtener el album completo. limit=0 o negativo = sin limite.
+    effective_limit = limit
+    if album and limit == 5:  # solo si es el default
+        effective_limit = 50
+    elif album and limit <= 0:
+        effective_limit = 0  # sin limite
+    res = music.search(query, effective_limit, album)
     if not res:
         return _contract(False, data={"results": []}, error=f"No encontré '{query}'.")
-    # Compactar: solo nombre, ruta, formato y álbum si está disponible
+    # Compactar: solo título, ruta, formato y álbum si está disponible
     compact = [{
-        "name": it.get("title"),
+        "title": it.get("title"),
         "path": it.get("path"),
         "format": it.get("ext", ""),
         "album": it.get("album"),
@@ -2598,8 +2605,8 @@ def music_search(query: str, limit: int = 5, album: str = None):
     return _contract(True, data={"results": compact}, error=None)
 
 
-def music_play(query_or_path: str):
-    return music.play(query_or_path)
+def music_play(query_or_path: str, restart: bool = False):
+    return music.play(query_or_path, restart=music._as_bool(restart))
 
 
 def music_queue(queries: list):
@@ -2650,8 +2657,12 @@ def music_favorites():
     return music.favorites()
 
 
-def music_stats(period: str = "today"):
-    return music.music_stats(period)
+def music_stats(period: str = "today", limit: int = 10):
+    return music.music_stats(period, limit)
+
+
+def music_top(period: str = "week", limit: int = 10):
+    return music.music_top(period, limit)
 
 
 def music_play_favorite(limit: int = 5):
@@ -2783,21 +2794,22 @@ TOOL_REGISTRY = {
     "close_tabs": {"fn": close_tabs, "sensitive": True, "schema": SCHEMA_CLOSE_TABS},
     "open_tab": {"fn": open_tab, "sensitive": False, "schema": SCHEMA_OPEN_TAB},
     "browser_action": {"fn": browser_action, "sensitive": True, "schema": SCHEMA_BROWSER_ACTION},
-    "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "album": {"type": "string", "description": "Filtro opcional por nombre de album (coincidencia parcial)"}}, "required": ["query"]}},
-    "music_play": {"fn": music_play, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_path": {"type": "string"}}, "required": ["query_or_path"]}},
+    "music_search": {"fn": music_search, "sensitive": False, "schema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "description": "Maximo de resultados (default 5; si se usa album, default 50 para obtener el album completo; 0 = sin limite)"}, "album": {"type": "string", "description": "Filtro opcional por nombre de album (coincidencia parcial tolerante, funciona aunque los tracks no tengan tag de album)"}}, "required": ["query"]}},
+    "music_play": {"fn": music_play, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_path": {"type": "string"}, "restart": {"type": "boolean", "default": False, "description": "Si es True, fuerza el reinicio de la pista aunque ya esté sonando/cargada"}}, "required": ["query_or_path"]}},
     "music_queue": {"fn": music_queue, "sensitive": False, "schema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "description": "Titulos en el orden en que deben sonar despues de la cancion actual"}}, "required": ["queries"]}},
     "music_queue_list": {"fn": music_queue_list, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_queue_clear": {"fn": music_queue_clear, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_now_playing": {"fn": music_now_playing, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_queue_remove": {"fn": music_queue_remove, "sensitive": False, "schema": {"type": "object", "properties": {"query_or_index": {"type": "string", "description": "Titulo o parte del titulo, posicion 1-based como texto, o 'ultima' para la ultima anadida"}, "index": {"type": "integer", "description": "Posicion 1-based en la cola (1 = la siguiente)"}, "query": {"type": "string", "description": "Titulo o palabras de la cancion a quitar"}}}},
-    "music_queue_play": {"fn": music_queue_play, "sensitive": False, "schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "default": 1, "description": "Posicion 1-based en la cola (1 = primera encolada). Las pistas anteriores se descartan."}}, "required": []}},
-    "music_control": {"fn": music_control, "sensitive": False, "schema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}},
+    "music_queue_play": {"fn": music_queue_play, "sensitive": False, "schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "default": 1, "description": "Posicion 1-based en la cola (1 = primera encolada). Con index>1 se DESCARTAN las pistas anteriores y se devuelven en 'discarded'."}}, "required": []}},
+    "music_control": {"fn": music_control, "sensitive": False, "schema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play", "pause", "toggle", "resume", "next", "previous", "prev", "anterior", "siguiente", "stop", "detener", "repeat", "repetir", "loop"], "description": "Accion de control: play/pause/toggle/resume (reanuda), next/siguiente (consume la cola si hay pistas encoladas; si no, siguiente de AIMP), previous/prev/anterior (historial de cola), stop/detener (detiene y suspende el avance automatico de la cola), repeat/repetir/loop (alternar bucle)."}}, "required": ["action"]}},
     "music_rebuild_index": {"fn": music_rebuild_index, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_recommend": {"fn": music_recommend, "sensitive": False, "schema": {"type": "object", "properties": {"mood": {"type": "string"}}}},
     "music_like": {"fn": music_like, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
     "music_dislike": {"fn": music_dislike, "sensitive": False, "schema": {"type": "object", "properties": {"song": {"type": "string"}}}},
     "music_favorites": {"fn": music_favorites, "sensitive": False, "schema": {"type": "object", "properties": {}}},
-    "music_stats": {"fn": music_stats, "sensitive": False, "schema": {"type": "object", "properties": {"period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "today"}}}},
+    "music_stats": {"fn": music_stats, "sensitive": False, "schema": {"type": "object", "properties": {"period": {"type": "string", "enum": ["day", "today", "week", "month", "all"], "default": "today", "description": "Ventana movil: day/today (24h), week (7 dias), month (30 dias), all (todo)"}, "limit": {"type": "integer", "default": 10, "description": "Cuantas canciones/artistas/albumes devolver en cada top"}}}},
+    "music_top": {"fn": music_top, "sensitive": False, "schema": {"type": "object", "properties": {"period": {"type": "string", "enum": ["day", "today", "week", "month", "all"], "default": "week"}, "limit": {"type": "integer", "default": 10}}, "required": []}},
     "music_play_favorite": {"fn": music_play_favorite, "sensitive": False, "schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}},
     "music_current": {"fn": music_current, "sensitive": False, "schema": {"type": "object", "properties": {}}},
     "music_skip": {

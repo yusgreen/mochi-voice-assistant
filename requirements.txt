@@ -16,6 +16,7 @@ sounddevice>=0.4.6
 numpy>=1.24.0
 pyttsx3>=2.90
 pywin32>=306       # reproducción de MP3 vía WMP (Windows)
+mutagen>=1.47.0     # metadatos de audio (album/artista/pista) para el índice de música
 # STT híbrido: fallback local
 faster-whisper>=1.0.0
 ctranslate2>=4.0.0
