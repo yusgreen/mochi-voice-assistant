@@ -948,6 +948,148 @@ def _split_search_parts(text: str) -> tuple[str, str]:
     return "", raw
 
 
+def _relaxed_token_similarity(a: str, b: str) -> float:
+    """Similitud para NOMBRES DE ARTISTA, tolerante a ASR (hell/hail, health/hail).
+
+    Mas laxa que _token_similarity: acepta esqueletos de consonantes cortos
+    (hl == hl) y prefijos del esqueleto (hl -> hlth). Solo se usa para resolver
+    artistas del indice, nunca para el titulo de una pista.
+    """
+    if not a or not b:
+        return 0.0
+    sim = _token_similarity(a, b)
+    if sim > 0:
+        return sim
+    if len(a) < 3 or len(b) < 3:
+        return 0.0
+    q_key, t_key = _phonetic_key(a), _phonetic_key(b)
+    if len(q_key) >= 2 and len(t_key) >= 2:
+        if q_key == t_key:
+            return 0.95
+        short, long_key = (q_key, t_key) if len(q_key) <= len(t_key) else (t_key, q_key)
+        if len(short) >= 2 and long_key.startswith(short):
+            return 0.85
+    if a[0] == b[0]:
+        ratio = difflib.SequenceMatcher(None, a, b).ratio()
+        if ratio >= 0.65:
+            return ratio
+        if a in b or b in a:
+            return 0.75
+    return 0.0
+
+
+def _coverage_relaxed(query_tokens: list[str], target_tokens: list[str]) -> float:
+    """Cobertura (sin reuso) usando similitud relajada de artista."""
+    if not query_tokens or not target_tokens:
+        return 0.0
+    available = list(range(len(target_tokens)))
+    total = 0.0
+    for qt in query_tokens:
+        best, best_i = 0.0, None
+        for i in available:
+            sim = _relaxed_token_similarity(qt, target_tokens[i])
+            if sim > best:
+                best, best_i = sim, i
+        if best_i is not None and best > 0:
+            available.remove(best_i)
+            total += best
+    return total / len(query_tokens)
+
+
+def _query_token_variants(query: str) -> list[list[str]]:
+    """Variantes de tokens de la consulta: original y palabras pegadas/cortadas.
+
+    Cubre ASR que separa una palabra ('he alth' -> 'health') ademas de la
+    transcripcion literal.
+    """
+    tokens = _core_tokens(_tokenize(query))
+    if not tokens:
+        return []
+    variants = [list(tokens)]
+    if len(tokens) >= 2:
+        for i in range(len(tokens) - 1):
+            variants.append(tokens[:i] + [tokens[i] + tokens[i + 1]] + tokens[i + 2:])
+        variants.append(["".join(tokens)])
+    seen, out = set(), []
+    for v in variants:
+        key = tuple(v)
+        if key not in seen:
+            seen.add(key)
+            out.append(v)
+    return out
+
+
+def _resolve_artist_query(query: str, items: list = None):
+    """Resuelve variantes ASR del nombre de un artista del indice.
+
+    Devuelve (artista_real, score) o None. Exige que el PRIMER token del
+    artista coincida (evita que 'sun' suelto resuelva a 'Hail The Sun') y que
+    al menos la mitad de la consulta encaje, con margen sobre el segundo
+    candidato para no adivinar entre artistas parecidos.
+    """
+    variants = _query_token_variants(query)
+    if not variants:
+        return None
+    if items is None:
+        items = _load_index()
+    artists: dict = {}
+    for it in items:
+        name = it.get("artist")
+        if name is None:
+            name = _split_search_parts(it.get("title") or "")[0]
+        name = (name or "").strip()
+        if name:
+            artists[name] = artists.get(name, 0) + 1
+    if not artists:
+        return None
+
+    q_compact = _normalize_text(query).replace(" ", "")
+    candidates = []
+    for name in artists:
+        a_tokens = _core_tokens(_tokenize(name))
+        if not a_tokens:
+            continue
+        if q_compact and q_compact == _normalize_text(name).replace(" ", ""):
+            candidates.append((name, 1.0))
+            continue
+        for q_tokens in variants:
+            if not q_tokens:
+                continue
+            q_cov = _coverage_relaxed(q_tokens, a_tokens)
+            a_cov = _coverage_relaxed(a_tokens, q_tokens)
+            first_sim = max(_relaxed_token_similarity(a_tokens[0], qt) for qt in q_tokens)
+            if q_cov < 0.5 or a_cov < 0.4 or first_sim < 0.70:
+                continue
+            candidates.append((name, 0.6 * q_cov + 0.4 * a_cov))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (-c[1], c[0]))
+    best_name, best_score = candidates[0]
+    runner_up = next((s for n, s in candidates[1:] if n != best_name), 0.0)
+    if best_score < 0.55 or (best_score - runner_up) < 0.08:
+        return None
+    return best_name, best_score
+
+
+def _artist_results(artist_name: str, items: list, limit: int) -> list:
+    """Pistas de un artista resuelto, en orden de album/pista."""
+    target = _normalize_text(artist_name)
+    picked = []
+    for it in items:
+        name = it.get("artist")
+        if name is None:
+            name = _split_search_parts(it.get("title") or "")[0]
+        if _normalize_text(name or "") == target:
+            picked.append(it)
+    picked.sort(key=lambda it: (
+        _normalize_text(it.get("album") or ""),
+        it.get("track") is None,
+        it.get("track") if it.get("track") is not None else 0,
+        it.get("title", ""),
+    ))
+    return picked[:limit]
+
+
 def _compact_ratio(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
@@ -1235,6 +1377,13 @@ def search(query: str, limit: int = 5, album: str = None) -> list:
             title_match = 1.0
         if confidence >= MIN_SEARCH_CONFIDENCE:
             scored.append((confidence, it, title_match))
+    if not scored and not q_artist and not q_album_core and not album:
+        # Variante fonetica del artista ("Hell the Sun", "health", "he alth"):
+        # resolver contra los artistas reales del indice y devolver su repertorio.
+        resolved = _resolve_artist_query(query, items)
+        if resolved:
+            logger.info("Artista resuelto por fonetica: %r -> %s", query, resolved[0])
+            return _artist_results(resolved[0], items, limit)
     if strict_album:
         # Dentro de un album real todas las pistas empatan en confianza: primero
         # las que coinciden con el titulo pedido y luego por numero de pista
@@ -1837,9 +1986,15 @@ def _title_coverage_for_query(query: str, item: dict) -> float:
         artist_tokens = _core_tokens(_tokenize(item_artist))
     else:
         artist_tokens = _core_tokens(_tokenize(_split_search_parts(item.get("title") or "")[0]))
-    rest = [t for t in q_tokens if t not in artist_tokens]
+    rest = [
+        t for t in q_tokens
+        if not any(
+            t == at or _relaxed_token_similarity(t, at) >= 0.70
+            for at in artist_tokens
+        )
+    ]
     if not rest:
-        return 1.0  # la consulta era solo el artista
+        return 1.0  # la consulta era (una variante de) el artista
     return _token_coverage(rest, item_tokens)
 
 

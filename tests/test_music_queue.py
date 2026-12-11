@@ -2110,6 +2110,83 @@ class PlayLogStatsTest(unittest.TestCase):
         self.assertEqual(data_week["count"], 3)
 
 
+class ArtistPhoneticTest(unittest.TestCase):
+    """Variantes ASR del nombre de artista del índice y cola curada."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for name in (
+            "Hail The Sun - Paranoia.flac",
+            "Hail The Sun - Misfire.flac",
+            "Hail The Sun - Little Song.flac",
+            "Polyphia - Playing God.flac",
+            "Dance Gavin Dance - Son of Robot.flac",
+        ):
+            (self.root / name).write_bytes(b"\x00" * 16)
+        self._old_dir = os.environ.get("MUSIC_DIR")
+        self._old_queue = os.environ.get("MUSIC_QUEUE")
+        os.environ["MUSIC_DIR"] = str(self.root)
+        os.environ["MUSIC_QUEUE"] = "0"  # sin watcher real en tests
+        self._index_patch = patch.object(
+            music, "_index_path", return_value=self.root / "index.json"
+        )
+        self._index_patch.start()
+        music.build_index(force=True)
+        with music._QUEUE_LOCK:
+            music.PLAY_QUEUE.clear()
+            music._PLAY_HISTORY.clear()
+        music._CURRENT_SONG["path"] = None
+
+    def tearDown(self):
+        self._index_patch.stop()
+        with music._QUEUE_LOCK:
+            music.PLAY_QUEUE.clear()
+            music._PLAY_HISTORY.clear()
+        music._CURRENT_SONG["path"] = None
+        for key, old in (("MUSIC_DIR", self._old_dir), ("MUSIC_QUEUE", self._old_queue)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        self.tmp.cleanup()
+
+    def test_variantes_foneticas_resuelven_al_artista_real(self):
+        for query in ("Hell the Sun", "Hell the Son", "health", "He alth"):
+            res = music.search(query, limit=5)
+            self.assertTrue(res, f"{query!r} no resolve")
+            self.assertTrue(
+                all(it.get("title", "").startswith("Hail The Sun") for it in res),
+                f"{query!r} -> {[it.get('title') for it in res]}",
+            )
+
+    def test_consulta_sin_match_no_inventa_artista(self):
+        self.assertEqual(music.search("zzzz", limit=5), [])
+        self.assertEqual(music.search("zzzz cancion inexistente", limit=5), [])
+
+    def test_cola_curada_con_artista_mal_transcrito(self):
+        with patch.object(music, "_aimp_now_playing",
+                          return_value={"playing": True, "path": None}):
+            out = music.enqueue_tracks(
+                ["Hell the Sun - Paranoia", "Polyphia - Playing God"]
+            )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([r["status"] for r in out["data"]["results"]],
+                         ["added", "added"])
+        self.assertEqual(
+            [e["title"] for e in out["data"]["queue"]],
+            ["Hail The Sun - Paranoia", "Polyphia - Playing God"],
+        )
+
+    def test_cola_por_artista_solo_resuelto(self):
+        with patch.object(music, "_aimp_now_playing",
+                          return_value={"playing": True, "path": None}):
+            out = music.enqueue_tracks(["Hell the Sun"])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([r["status"] for r in out["data"]["results"]], ["added"])
+        self.assertTrue(out["data"]["added"][0]["title"].startswith("Hail The Sun"))
+
+
 class SamePathTest(unittest.TestCase):
     """Tests para _same_path() con normalización de rutas."""
 
