@@ -1,183 +1,212 @@
-# MIPROPIOCHATBOT — Asistente personal de escritorio (híbrido)
+# MIPROPIOCHATBOT — Mochi
 
-## Visión
-Asistente personal en español para Windows que entiende lenguaje natural de verdad
-(sin parser rígido) y ejecuta acciones básicas de escritorio. Híbrido: cerebro en la
-nube (API) para calidad y tool calling robusto, con fallback local (Ollama) para
-modo offline degradado. Primero solo texto; la voz se añade después.
+Asistente personal de escritorio para Windows, en español, que entiende lenguaje
+natural y ejecuta acciones reales: abre aplicaciones, gestiona archivos y
+documentos, toma notas, controla el sistema y las ventanas, automatiza el
+navegador y YouTube, y reproduce música local.
 
-## Getting started
+Es híbrido: usa un LLM en la nube para calidad y tool calling, con fallback local
+(Ollama) para modo degradado. La voz es bidireccional (STT + TTS) y existe un
+modo continuo tipo JARVIS.
 
-1. Requisitos:
-   - Python 3.10+ (testado en 3.13)
-   - Windows 10/11
-   - (Opcional) OPENAI_API_KEY con budget mínimo (~$0.01 para probar)
-     o Ollama instalado para modo offline
+> **Estado (dic 2026):** v2 en desarrollo activo. Se usa por consola y voz;
+> **todavía no tiene interfaz gráfica**. WhatsApp no está integrado: solo puede
+> abrir la app si está en la whitelist.
 
-2. Instalación:
-   ```bash
-   git clone <repo>  # o descarga y descomprime
-   cd MIPROPIOCHATBOT
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
+## Modos de uso
 
-3. Configuración:
-   - Copiar `.env.example` a `.env` y poner la API key (o dejar modo Ollama).
-   - Opcional: `HISTORY_WINDOW` en `.env` (default 20).
-
-4. Uso:
-   ```bash
-   python main.py
-   ```
-
-## Alcance v1 (texto)
-**Incluido:**
-- Chat natural con LLM (function calling).
-- Abrir apps de la whitelist (una o varias).
-- Listar apps disponibles.
-- Crear/leer/borrar archivos en `workspace/` (confirmación para borrar/sobrescribir).
-- Notas persistentes (apuntar, listar, buscar, borrar con confirmación).
-- Consultas: hora, fecha, mis archivos, mis notas, mis apps.
-- Cambio de nombre del usuario ("llámame X") como tool.
-- Historial de conversación persistente (ventana deslizante).
-- Ayuda y salida.
-
-**Excluido (v2/v3):** voz (STT/TTS), wake word, GUI, WhatsApp, rutinas, contactos avanzados, streaming.
-
-## Alcance v2+ (futuro)
-- Voz offline (faster-whisper + Piper).
-- Interfaz gráfica.
-- Integración WhatsApp.
-- Rutinas y contactos.
-
-## Modo offline (expectativas)
-El fallback local (Ollama) es **degradado**: chat de texto y, a lo sumo, tools
-triviales (hora/fecha). No promete paridad con el modo API. Requiere cerrar apps
-pesadas (navegador, IDE) para que el modelo quepa en 4 GB de VRAM.
-
-## Modo Ollama (offline / fallback)
-Requisitos: Ollama instalado y corriendo (`ollama serve`) + modelo descargado
-(`ollama pull qwen2.5:3b`).
-
-Configuración (data/config.json o env):
-- llm_provider: "auto" (default) | "openai" | "ollama"
-- ollama_model: "qwen2.5:3b" (default)
-- ollama_enable_tools: false (default) — ver advertencia abajo
-- ollama_timeout: 60
-
-Modos:
-- "auto": usa OpenAI si hay OPENAI_API_KEY; si falla o no hay, cae a Ollama
-  si está disponible.
-- "openai": solo OpenAI. Error si no hay key.
-- "ollama": solo Ollama. Error si no está corriendo.
-
-⚠️ Advertencia de calidad:
-- Con ollama_enable_tools=false (default), el asistente responde en texto
-  pero NO ejecuta acciones (abrir apps, archivos, notas). Es chat conversacional.
-- Con ollama_enable_tools=true, el modelo 3B intentará tool calling pero la
-  calidad es irregular: JSON malformado, tools inventadas, aclaraciones
-  innecesarias. Útil para probar el flujo, no para uso diario.
-- Hardware 8 GB RAM + 4 GB VRAM: qwen2.5:3b cabe, pero requiere cerrar
-  navegador y apps pesadas. Si la latencia supera 30s por respuesta, el
-  hardware es insuficiente.
-- Para uso real de acciones, usa OpenAI (gpt-4o-mini es muy barato).
-
-Verificación:
-    python -c "import llm; print(llm._ollama_available())"
-    → True si Ollama está corriendo.
-
-## Apps disponibles
-
-| Alias principal | Binario | Notas |
+| Modo | Comando | Descripción |
 |---|---|---|
-| bloc de notas | notepad.exe | En PATH por defecto en Windows. |
-| edge | `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` | Ruta absoluta; Edge no está en PATH por defecto. |
-| calculadora | explorer.exe + shell:AppsFolder... | App UWP lanzada vía explorer. |
-| explorador | explorer.exe | En PATH por defecto en Windows. |
-| terminal | cmd.exe | cmd.exe; wt.exe no incluido en v1. |
-| configuración | explorer.exe + ms-settings: | URI ms-settings: lanzado vía explorer. |
+| Texto | `python main.py` | Chat en consola con streaming y tool calling. |
+| Voz única | `python main.py --voice` | Graba ~5 s, transcribe, ejecuta y responde por voz. |
+| Continuo | `python main.py --continuous` | Bucle IDLE → escucha (VAD) → LLM → TTS. Usa Gemini Live (audio a audio) y cae a la cascada STT → LLM → TTS si falla. |
 
-Verificación: `python smoke_test_apps.py`
+Wake word opcional: `WAKE_WORD_ENABLED=1 python main.py --continuous`.
+En modo voz el historial se reduce a 6 turnos para bajar latencia.
+
+## Arquitectura
+
+- `agent.py`: orquesta la conversación, elige el subconjunto de tools por
+  intención y centraliza las confirmaciones.
+- `llm.py`: cliente OpenAI-compatible (NVIDIA NIM por defecto; también OpenAI u
+  Ollama) y conversión del registro de tools a function calling.
+- `tools.py`: registro de herramientas con contrato `{ok, data, error}`.
+- `voice.py` / `audio_playback.py`: STT (Groq Whisper, fallback faster-whisper),
+  TTS (edge-tts, fallback local opcional con pyttsx3), VAD, filtro anti-eco y
+  wake word.
+- `continuous_agent.py` + `live_session.py` + `live_tools.py`: modo continuo con
+  Gemini Live API (audio nativo), puente de tools, reconexión y fallback a la
+  cascada local.
+- `music.py`: índice de la biblioteca local (mutagen), búsqueda tolerante a
+  typos, cola, reproducción en AIMP y estadísticas de escucha.
+- `db.py`: SQLite en WAL (`music_plays`, `music_preferences`, `agenda_items`).
+- `agenda.py`, `memory.py`, `prompts.py`, `config.py`: pendientes, notas e
+  historial, prompts y configuración.
+
+## Requisitos
+
+- Python 3.10+ (probado en 3.13).
+- Windows 10/11.
+- `NVIDIA_API_KEY` (proveedor por defecto), `GROQ_API_KEY` (STT) y, para el modo
+  continuo, `GEMINI_API_KEY`. Opcional: `OPENAI_API_KEY` u Ollama local.
+- Para música: AIMP instalado (y su plugin WebControl si quieres seek).
+- Para automatización de navegador: Edge/Chrome con CDP y `playwright install`.
+
+## Instalación
+
+```bash
+git clone https://github.com/yusgreen/mochi-voice-assistant.git
+cd mochi-voice-assistant
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+playwright install chromium   # solo si usarás automatización de navegador
+copy .env.example .env
+```
+
+Edita `.env` con tus claves y ejecuta `python main.py`.
+
+## Configuración
+
+Todo se lee de `.env` (precedencia: entorno > `data/config.json` > defaults).
+Las variables principales:
+
+| Variable | Default | Para qué |
+|---|---|---|
+| `LLM_PROVIDER` | `nvidia` | `nvidia`, `openai`, `ollama` o `auto`. |
+| `NVIDIA_API_KEY` / `NVIDIA_BASE_URL` / `NVIDIA_MODEL` | — / NIM / nemotron | LLM en la nube por defecto. |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | — | Proveedor alternativo compatible. |
+| `GROQ_API_KEY` / `GROQ_STT_MODEL` | — / `whisper-large-v3-turbo` | Transcripción de voz. |
+| `GEMINI_API_KEY` | — | Gemini Live (modo continuo). |
+| `STT_FALLBACK_MODE` | `auto` | Fallback local con faster-whisper. |
+| `TTS_BACKEND` / `TTS_LOCAL_FALLBACK` | `edge-tts` / `false` | Voz de salida y respaldo local. |
+| `HISTORY_WINDOW` / `MAX_ITERATIONS` | `20` / `5` | Contexto y límite de tool calls. |
+| `CONTINUOUS_TTS`, `CONTINUOUS_REQUIRE_ADDRESS`, `BARGE_IN`, `ECHO_FILTER` | `1`, `0`, `0`, `0` | Comportamiento del modo continuo. |
+| `SYSTEM_POWER` | `1` | Apagar, reiniciar, suspender, bloquear (con confirmación). |
+| `BROWSER_AUTOMATION` / `CDP_PORT` | `0` / `9222` | Automatización de navegador. |
+| `EXECUTE_SCRIPTS` / `SCRIPT_TIMEOUT` | `0` / `30` | Scripts Python en `workspace/` (opt-in). |
+| `AUTO_SKIP_ADS` | `1` | Omitir anuncios de YouTube. |
+| `YOUTUBE_API_KEY` | — | Búsqueda de videos (Data API v3). |
+| `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | — | OAuth para playlists propias. |
+| `MUSIC_DIR` / `AIMP_REMOTE_URL` | — / `http://127.0.0.1:3553` | Biblioteca local y control de AIMP. |
+
+El archivo `.env.example` documenta el resto (audio, VAD, tiempos de TTS, etc.).
+
+## Ejemplos
+
+- "¿Qué hora es?" · "Abre el bloc de notas" · "Cierra Spotify"
+- "Apunta: comprar pan" · "Lista mis notas" · "Busca en mis notas pan"
+- "Busca el archivo informe" · "Lee el PDF de la carpeta Descargas"
+- "Sube el volumen" · "Minimiza la ventana de Chrome" · "Cierra la calculadora"
+- "Busca en YouTube lofi" · "Pon el primero" · "Pausa el video"
+- "Reproduce el álbum X" · "Qué sigue en la cola" · "Mi canción más escuchada"
+- "Llámame Ángel" · "Salir"
+
+## Capacidades
+
+- **Aplicaciones:** whitelist configurable en `data/apps.json` con alias,
+  lanzamiento por ruta, acceso directo o UWP.
+- **Archivos:** crear, añadir, leer, borrar, buscar y abrir archivos en
+  `workspace/`, Documentos, Descargas y Escritorio.
+- **Documentos:** inspeccionar y extraer texto de `.docx`, `.pdf`, `.xlsx`,
+  `.pptx`, `.txt`, `.csv`; editar párrafos, reemplazar texto y celdas de Excel
+  creando copia `.bak`.
+- **Notas:** notas persistentes con búsqueda, listado y borrado.
+- **Sistema y ventanas:** volumen, energía, minimizar, ajustar, maximizar,
+  enfocar y cerrar ventanas o pestañas.
+- **Navegador y YouTube:** navegación, click, escritura, teclas, capturas,
+  control de video, skip de anuncios, búsqueda por API y playlists por OAuth.
+- **Música:** búsqueda por título/artista/álbum, cola, reproducción en AIMP,
+  estadísticas por día/semana/mes/todo.
+- **Personalización:** nombre del usuario, fecha/hora e historial persistente.
 
 ## Seguridad
-- Sandbox `workspace/` para archivos (validación de path traversal).
-- Whitelist de apps en `data/apps.json`.
-- Confirmación central para acciones sensibles (borrar, sobrescribir, WhatsApp nuevo).
-- Subprocess con lista de args, nunca `shell=True` con string interpolado.
-- Secretos solo en `.env` (gitignored).
+
+- Sandbox de archivos con validación de *path traversal* y raíces permitidas.
+- Whitelist de aplicaciones en `data/apps.json`.
+- Confirmación central para acciones destructivas (borrar, sobrescribir,
+  apagar) y confirmación por voz en modo voz.
+- Subprocess con lista de argumentos, nunca `shell=True` con texto interpolado.
+- Scripts (`EXECUTE_SCRIPTS`) y automatización de navegador
+  (`BROWSER_AUTOMATION`) desactivados por defecto.
+- Secretos solo en `.env` (ignorado por Git).
 
 ## Estructura
+
 ```
 MIPROPIOCHATBOT/
-├── README.md
-├── main.py
-├── agent.py
-├── llm.py
-├── tools.py
-├── memory.py
-├── config.py
-├── data/
-│   ├── apps.json
-│   ├── config.json
-│   └── memory.json   (generado en runtime)
-├── workspace/
-├── tests/
+├── main.py                 # CLI: texto, --voice, --continuous
+├── agent.py                # orquestación, intenciones y confirmaciones
+├── llm.py                  # proveedor LLM y schemas de tools
+├── tools.py                # registro de herramientas
+├── continuous_agent.py     # modo continuo (Live + fallback)
+├── live_session.py         # sesión Gemini Live
+├── live_tools.py           # puente de tools para Live
+├── live_spike.py           # spike aislado de Live
+├── voice.py                # STT/TTS, VAD y wake word
+├── tts_stream.py           # streaming de voz
+├── audio_playback.py       # reproducción de audio
+├── music.py                # biblioteca, cola y AIMP
+├── db.py                   # SQLite WAL
+├── agenda.py               # pendientes
+├── memory.py               # notas, historial y preferencias
+├── prompts.py              # system prompts
+├── config.py               # configuración y logging
+├── data/                   # apps.json, config.json, cachés de runtime
+├── workspace/              # sandbox de archivos
+├── tests/                  # suite de pruebas
 ├── .env.example
-├── .gitignore
-└── requirements.txt
+├── requirements.txt
+└── mochi.db                # generado en runtime
 ```
 
+## Pruebas
+
+```bash
+python -m pytest -q
+```
+
+Más de 400 pruebas automatizadas: unidad, *fast paths* de intenciones,
+integración de tools y flujos del agente.
+
 ## Decisiones de diseño
-- Modo offline degradado: Ollama con qwen2.5:3b sirve para chat sin tools o tools triviales (hora/fecha). NO hay paridad con gpt-4o-mini. Requiere cerrar apps pesadas (navegador, VS Code) por límite de 8 GB RAM.
-- Ventana de historial: N=20 turnos (user+assistant = 1 turno), configurable vía HISTORY_WINDOW.
-- Bucle de tool calls limitado a MAX_ITERATIONS=5. Al superar, corta con mensaje amable al usuario.
-- Sandbox workspace/ con validación de path traversal (realpath + prefijo).
-- Confirmación central para acciones sensibles: borrar archivo, sobrescribir, borrar nota.
-- Errores de tools se devuelven al LLM como resultado estructurado, nunca como excepción que mate el proceso.
-- Precedencia de configuración: variables de entorno > data/config.json > DEFAULTS. set_pref() persiste en config.json.
-## Setup
-1. Crear entorno virtual e instalar dependencias:
-   ```bash
-   pip install -r requirements.txt
-   ```
-2. Copiar `.env.example` a `.env` y poner la API key.
-3. (Opcional, offline) Instalar Ollama y descargar el modelo configurado.
-4. Ejecutar:
-   ```bash
-   python main.py
-   ```
 
-## Decisiones técnicas
-- Proveedor API v1: OpenAI-compatible (`gpt-4o-mini` o NVIDIA via `OPENAI_BASE_URL`/`OPENAI_MODEL`).
-- Ventana de historial: 20 turnos (configurable).
-- max_iterations de tool calls: 5.
-- v1 bloqueante (sin streaming).
+- **Híbrido con fallback:** nube para calidad; Ollama queda como modo degradado
+  (chat y tools triviales), no como paridad.
+- **Ventana de historial** de 20 turnos (6 en voz) y **máximo 5 iteraciones** de
+  tool calls por turno.
+- **Subconjunto de tools por intención** (`TOOL_SUBSET=1`) para reducir tokens y
+  latencia sin perder herramientas.
+- **Errores de tools** se devuelven al LLM como resultado estructurado, nunca
+  como excepción que mate el proceso.
+- **Persistencia:** SQLite en WAL para estadísticas y agenda; JSON para notas y
+  preferencias simples.
+- **Confirmación central** en lugar de preguntar dentro de cada tool.
 
-## v2 — Voz y modo continuo
+## Limitaciones conocidas
 
-Modos de ejecución:
-- Texto: `python main.py`
-- Voz única: `python main.py --voice`
-- Continuo: `python main.py --continuous` (sin wake word por defecto)
-- Con wake word: `WAKE_WORD_ENABLED=1 python main.py --continuous`
+- Solo Windows (pywin32, UI Automation, AIMP y `explorer.exe`).
+- **Sin interfaz gráfica todavía**; hoy la entrada es consola o voz.
+- WhatsApp: no hay integración de mensajes, solo apertura de la app.
+- Gemini Live usa un modelo *preview*: requiere clave, puede reconectar y, sin
+  cancelación de eco (AEC), `BARGE_IN` está desactivado por defecto.
+- La whitelist de apps es específica de cada máquina: edita `data/apps.json`.
+- AIMP debe estar instalado; seek/adelantar requiere su plugin WebControl.
+- Ollama con modelos 3B es útil para probar, no para uso diario con tools.
+- Las tools de agenda (`agenda_add/list/complete/delete`) existen y persisten en
+  SQLite, pero el enrutado por intención del modo texto todavía no las incluye;
+  en modo continuo (Live) sí se declaran al modelo.
 
-Variables de entorno relevantes (ver `.env.example`):
-- `NVIDIA_API_KEY`, `NVIDIA_BASE_URL`, `NVIDIA_MODEL` (LLM por defecto).
-- `GROQ_API_KEY`, `GROQ_STT_MODEL` (STT en la nube).
-- `SYSTEM_POWER=1` para habilitar control de energía.
-- `BROWSER_AUTOMATION=1` para automatización de navegador vía CDP (puerto `CDP_PORT=9222`).
-- `AUTO_SKIP_ADS=1` para omitir anuncios de YouTube automáticamente.
-- `YOUTUBE_API_KEY` para búsqueda estructurada en YouTube.
-- `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` para OAuth (playlists propias).
-- `CONTINUOUS_TTS=1`, `TTS_RATE`, `TTS_PREBUFFER_MS`, `TTS_STALL_S`, `CONTINUOUS_REQUIRE_ADDRESS=1`.
-- `ECHO_FILTER=0` (default), `FOLLOWUP_WINDOW=0`.
+## Hoja de ruta
 
-Funcionalidades v2:
-- STT (Groq Whisper) + TTS (edge-tts) con VAD y filtro anti-eco.
-- Modo continuo JARVIS con sleep/wake por voz.
-- Tools de archivos, documentos (docx/pdf/xlsx/pptx), sistema (volumen, energía), ventanas y pestañas.
-- Automatización de navegador (Playwright/CDP): navegación, clicks, teclas, control de video de YouTube, skip de anuncios.
-- Búsqueda en YouTube (Data API v3) y OAuth para playlists propias.
-- Suite de tests: 131 OK.
+- Interfaz gráfica (estados: escuchando, pensando, hablando).
+- Exponer agenda y resto de tools fuera de sus grupos de intención en modo texto.
+- Cancelación de eco para barge-in real.
+- Empaquetado e instalador para Windows.
+- Capturas y demo en el README.
+
+## Historial
+
+- `RELEASE_NOTES_v1.0.0.md`: primera release (texto, tools, fallback Ollama).
+- README actualizado a dic 2026 para reflejar voz, modo continuo, música,
+  documentos, agenda y el estado real de la suite de pruebas.
